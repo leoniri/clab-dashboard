@@ -52,7 +52,7 @@
   </form>
   <p class="hint foot">First install? The admin password was printed by the installer and is kept in
     <code>/var/lib/clab-dashboard/initial-admin-password</code> until you change it.</p>
-  <footer class="credit">Created &amp; maintained by <a href="https://github.com/leoniri" target="_blank" rel="noopener">Leonir Hoxha</a></footer>
+  <footer class="credit"><span id="ver"></span>Created &amp; maintained by <a href="https://github.com/leoniri" target="_blank" rel="noopener">Leonir Hoxha</a></footer>
 </main>
 <script>
 (function(){
@@ -67,6 +67,10 @@
 
   fetch("/api/auth/me", {cache: "no-store"}).then(function(r){ return r.json(); }).then(function(m){
     if (!m.enabled || m.user) location.replace(next);
+  }).catch(function(){});
+
+  fetch("/api/health", {cache: "no-store"}).then(function(r){ return r.json(); }).then(function(h){
+    if (h.version) document.getElementById("ver").textContent = "Version " + h.version + " · ";
   }).catch(function(){});
 
   var f = document.getElementById("f"), err = document.getElementById("err"), go = document.getElementById("go");

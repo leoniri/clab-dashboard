@@ -292,6 +292,9 @@ function credit(){
   f.innerHTML = 'Created &amp; maintained by <a href="https://github.com/leoniri" target="_blank" rel="noopener">Leonir Hoxha</a>';
   page.insertAdjacentElement("afterend", f);
   document.body.classList.add("has-credit");
+  fetch("/api/health", {cache:"no-store"}).then(function(r){ return r.json(); }).then(function(h){
+    if (h.version) f.insertBefore(el("span", "ver", "Version " + h.version + " · "), f.firstChild);
+  }).catch(function(){});
 }
 
 // ---------- shell: app bar ----------
