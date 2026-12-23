@@ -681,10 +681,10 @@ function renderLabs(s){
     var lanOn = l.lan && l.lan.enabled, lanLive = lanOn ? l.lan.active.length : 0;
     if (lanLive) notes.push(badge("ok", "LAN · " + lanLive, lanLive + " management address(es) live on your LAN", "lan"));
     Object.keys(l.kinds || {}).sort().forEach(function(k){
-      var img = ((l.nodes || []).filter(function(n){ return n.kind === k; })[0] || {}).image;
-      var t = el("span","tag " + UI.kindClass(k, img)); t.title = k;
+      // the server already counts FRR, GoBGP and Snort apart from plain linux
+      var t = el("span","tag " + UI.kindClass(k)); t.title = k;
       t.appendChild(el("i")); t.appendChild(el("b", null, l.kinds[k] + "×"));
-      t.appendChild(document.createTextNode(UI.kindLabel(k, img)));
+      t.appendChild(document.createTextNode(UI.kindLabel(k)));
       meta.appendChild(t);
     });
     if (notes.length && meta.children.length) meta.appendChild(el("span","sep"));

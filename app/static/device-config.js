@@ -138,13 +138,15 @@ function open(lab, node, opts){
   pRun.appendChild(runRow); pRun.appendChild(runMsg); pRun.appendChild(pre);
   var nd = ((lab.nodes || []).filter(function(n){ return n.name === node; })[0]) || {};
   var plat = nd.kind === "nokia_srlinux" ? "srl"
-           : (nd.kind === "frr" || (nd.kind === "linux" && /frr/.test(nd.image || ""))) ? "frr"
+           : (/^(frr|sonic-vs|cumulus_cvx|cvx)$/.test(nd.kind) || (nd.kind === "linux" && /frr/.test(nd.image || ""))) ? "frr"
            : /^cisco_xrd/.test(nd.kind) ? "xr" : "ios";
   pRun.appendChild(el("p","dc-hint", plat === "srl"
     ? "Shown as flat `set` commands, the way it is saved to the node's .cli startup file. What "
       + "containerlab's bootstrap owns (management, TLS, gNMI/JSON-RPC, AAA, the factory ACLs) is left out."
     : plat === "frr"
     ? "Shown as it is saved to the frr.conf the topology bind-mounts into the container."
+      + (nd.kind === "sonic-vs" ? " Ports and addresses are in SONiC's CONFIG_DB, which is saved along with it."
+         : /cvx$/.test(nd.kind) ? " Addresses are in /etc/network/interfaces, a file of the lab as well." : "")
     : "Shown as it would be saved to the startup file: vrnetlab's own "
       + "management settings (management VRF / interface, clab user) and certificates are left out, "
       + "because the router gets those from containerlab at boot."));

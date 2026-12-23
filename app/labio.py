@@ -250,6 +250,9 @@ def _rename_lab(topo_path, new_name, log):
         text = fh.read()
     new, n = re.subn(r"^name:\s*.*$", "name: %s" % new_name, text, count=1, flags=re.M)
     if n:
+        old = re.search(r"^name:\s*[\"']?([\w-]+)", text, re.M)
+        if old:         # host commands name the container (GoBGP, Snort)
+            new = re.sub(r"(ip -n clab-)%s-" % re.escape(old.group(1)), r"\g<1>%s-" % new_name, new)
         with open(topo_path, "w") as fh:
             fh.write(new)
         log("lab renamed to %s (another lab already uses its name)" % new_name)

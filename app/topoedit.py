@@ -38,11 +38,13 @@ import ipaddress
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import time
 
 import editor
+import nosconf
 import sysbin
 
 DOCKER = sysbin.find("docker")
@@ -64,20 +66,22 @@ ROUTERS = {
 # routers that are plain containers but are told their ports when the container
 # is created: a new port needs a redeploy, and there is no VM disk to reset
 CONTAINER_ROUTERS = {"cisco_xrd": {"max_eth": 32, "if": "xr"}}
+# SONiC also reads its port list only when it starts, but has no login to wait for
+FIXED_PORTS = {"sonic-vs": {"max_eth": 32, "if": "sonic"}}
 # native containers: interfaces can come and go at any time (SR Linux picks up
 # e1-N netdevs whenever they appear - containerlab itself adds them after start)
-NATIVE = {"linux", "nokia_srlinux"}
+NATIVE = {"linux", "nokia_srlinux", "cumulus_cvx"}
 LINUX_MAX_ETH = 64
 NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,30}$")
-PORT_RE = re.compile(r"^(?:eth|e1-)([1-9][0-9]{0,2})$")
+PORT_RE = re.compile(r"^(?:eth|e1-|swp)([1-9][0-9]{0,2})$")
 XRD_PORT_RE = re.compile(r"^Gi0-0-0-(0|[1-9][0-9]{0,2})$")
 # data port N (from 1) as containerlab names it, per kind (default ethN);
 # XRd Control Plane counts from 0
-PORT_FMT = {"nokia_srlinux": "e1-%d", "cisco_xrd": "Gi0-0-0-%d"}
+PORT_FMT = {"nokia_srlinux": "e1-%d", "cisco_xrd": "Gi0-0-0-%d", "cumulus_cvx": "swp%d"}
 
 
 def router_meta(kind):
-    return ROUTERS.get(kind) or CONTAINER_ROUTERS.get(kind)
+    return ROUTERS.get(kind) or CONTAINER_ROUTERS.get(kind) or FIXED_PORTS.get(kind)
 
 
 def port_name(kind, n):
@@ -118,6 +122,10 @@ def iface_name(kind, n, nic=None):
         return "Ethernet1/%d" % n
     if kind == "nokia_srlinux":
         return "ethernet-1/%d" % n
+    if style == "sonic":
+        return nosconf.sonic_port(n)
+    if kind == "cumulus_cvx":
+        return "swp%d" % n
     return "eth%d" % n
 
 
@@ -150,7 +158,7 @@ def _node_kind(doc, name):
     topo = doc.get("topology") or {}
     n = (topo.get("nodes") or {}).get(name) or {}
     k = n.get("kind") or (topo.get("defaults") or {}).get("kind") or "linux"
-    return {"srl": "nokia_srlinux"}.get(k, k)
+    return {"srl": "nokia_srlinux", "cvx": "cumulus_cvx"}.get(k, k)
 
 
 def _links(doc):
@@ -295,7 +303,7 @@ def plan(lab, changes, kinds_supported):
                 errors.append("link end %s is not a node" % n)
                 continue
             kind = new_kind.get(n) or _node_kind(doc, n)
-            kind = "linux" if kind == "frr" else kind
+            kind = "linux" if kind in ("frr", "gobgp", "snort") else kind
             lim = (router_meta(kind) or {}).get("max_eth", LINUX_MAX_ETH)
             num = port_num(p)
             if not 1 <= num <= lim or p != port_name(kind, num):
@@ -433,7 +441,7 @@ def write_topology(lab, ch, builder_kinds, log):
         name, kind, image = nn["name"], nn["kind"], nn["image"]
         node = CommentedMap()
         bkind = kind
-        if kind == "frr":                 # a builder kind: FRR runs as kind linux
+        if kind in ("frr", "gobgp", "snort"):     # builder kinds that run as kind linux
             kind = "linux"
         node["kind"] = kind
         kimage = (kinds or {}).get(kind, {}).get("image") if kinds else None
@@ -469,6 +477,26 @@ def write_topology(lab, ch, builder_kinds, log):
             node["sysctls"] = CommentedMap([("net.ipv4.ip_forward", 1),
                                             ("net.mpls.platform_labels", 1048575)])
             node["exec"] = CommentedSeq(["touch /etc/frr/vtysh.conf"])
+        if bkind in nosconf.KINDS:
+            bare = nosconf.bare_node(bkind, name, image, ip, (doc.get("mgmt") or {}).get("ipv4-subnet"))
+            top, files = nosconf.extras(bare, {"igp_tag": "CORE", "igp": "none", "mtu": 1500}, lab["name"])
+            if bkind == "cumulus_cvx":     # every daemon on, so whatever gets configured later runs
+                import builder
+                files["configs/%s.daemons" % name] = builder.frr_daemons(
+                    {"run_igp": True, "bgp": True}, "isis").replace("ospfd=no", "ospfd=yes")
+            node.update(top)
+            for rel, body in files.items():
+                full = os.path.join(base, rel)
+                if os.path.exists(full):
+                    continue
+                st = os.stat(base)
+                if not os.path.isdir(os.path.dirname(full)):
+                    os.makedirs(os.path.dirname(full))
+                    os.chown(os.path.dirname(full), st.st_uid, st.st_gid)
+                with open(full, "w") as fh:
+                    fh.write(body)
+                os.chown(full, st.st_uid, st.st_gid)
+                created.append(rel)
         cfg = _base_config(kind, name)
         if cfg is not None:
             rel = os.path.join("configs", "%s.cfg" % name)
@@ -499,6 +527,12 @@ def write_topology(lab, ch, builder_kinds, log):
         item["endpoints"] = eps
         links.append(item)
         log("topology: + link %s:%s - %s:%s" % (l["a"], l["a_if"], l["b"], l["b_if"]))
+        for me, far in (("a", "b"), ("b", "a")):
+            kind = _node_kind(doc, l[me])
+            if kind in ("cumulus_cvx", "sonic-vs"):        # these list their ports in a file of their own
+                name = iface_name(kind, port_num(l[me + "_if"]))
+                if nosconf.add_port(base, kind, nodes[l[me]].get("binds"), name, l.get(me + "_ip"), l[far]):
+                    log("  %s: %s added to its interface configuration" % (l[me], name))
     for l in ch["remove_links"]:
         log("topology: - link %s:%s - %s:%s" % (l["a"], l["a_if"], l["b"], l["b_if"]))
     for n in ch["remove_nodes"]:
@@ -698,6 +732,28 @@ def _exec_lines(doc, node):
     return []
 
 
+def _argv(doc, node, cmd):
+    """An exec: line as docker exec arguments. GoBGP's image has no shell."""
+    if nosconf.tool_of(_node_kind(doc, node), _node_image(doc, node)) == "gobgp":
+        return shlex.split(cmd)
+    return ["sh", "-c", cmd]
+
+
+def _host_ip(doc, node, port=None):
+    """`ip -n clab-<lab>-<node> ...` lines the topology runs on the host (images
+    without `ip`), as arguments for ip inside the node's namespace."""
+    n = ((doc.get("topology") or {}).get("nodes") or {}).get(node) or {}
+    out = []
+    for stage in (n.get("stages") or {}).values():
+        for e in (stage.get("exec") if hasattr(stage, "get") else None) or []:
+            w = shlex.split(str(e.get("command") or "")) if hasattr(e, "get") else []
+            if e.get("target") == "host" and w[:2] == ["ip", "-n"] and len(w) > 3 \
+                    and w[2] == "clab-%s-%s" % (doc.get("name"), node):
+                if port is None or port in w[3:] or w[3] == "route":
+                    out.append(w[3:])
+    return out
+
+
 def _boot_linked(lab, doc, nodes, log):
     """Start stopped nodes frozen, give them every link they have in doc, then
     let them run. vrnetlab VMs see their NICs at boot; native containers get
@@ -772,16 +828,35 @@ def _boot_linked(lab, doc, nodes, log):
     for n in nodes:
         if _node_kind(doc, n) in ROUTERS:
             continue
+        for args in _host_ip(doc, n):
+            rc, out, err = _ns(cn[n], IP, *args)
+            log("  %s: ip %s%s" % (n, " ".join(args), "" if rc == 0 else "  (failed: %s)" % (err or out).strip()[:160]))
         for cmd in _exec_lines(doc, n):
-            rc, out, err = _run([DOCKER, "exec", cn[n], "sh", "-c", cmd], timeout=60)
+            rc, out, err = _run([DOCKER, "exec", cn[n]] + _argv(doc, n, cmd), timeout=120)
             log("  %s: %s%s" % (n, cmd, "" if rc == 0 else "  (failed: %s)" % (err or out).strip()[:160]))
     # the neighbour's end of each link is new too: its MTU, MPLS input and
     # VRF membership came from its own exec: lines for that port
     for n, p in renewed:
+        for args in _host_ip(doc, n, p):
+            _ns(_cname(lab, n), IP, *args)
+        if _node_kind(doc, n) == "cumulus_cvx":
+            _run([DOCKER, "exec", _cname(lab, n), "ifreload", "-a"], timeout=60)
         for cmd in _exec_lines(doc, n):
-            if re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(p), cmd):
+            # a host's routes went away with the port as well
+            if re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(p), cmd) or cmd.startswith("ip route add "):
                 rc, out, err = _run([DOCKER, "exec", _cname(lab, n), "sh", "-c", cmd], timeout=60)
+                if "File exists" in err + out:
+                    continue
                 log("  %s: %s%s" % (n, cmd, "" if rc == 0 else "  (failed: %s)" % (err or out).strip()[:160]))
+    # SONiC's switch process keeps the old link open: start its processes again
+    for n in sorted({n for n, _ in renewed if _node_kind(doc, n) == "sonic-vs"}):
+        rc, _, _ = _run([DOCKER, "exec", _cname(lab, n), "grep", "-q", "start.sh reload", nosconf.LAB + "/start.sh"])
+        if rc != 0:
+            log("  %s: its port was renewed - restart %s as well, SONiC does not pick that up" % (n, n))
+            continue
+        _run([DOCKER, "exec", "-d", _cname(lab, n), "bash", nosconf.LAB + "/start.sh", "reload"], timeout=30)
+        log("  %s: SONiC restarts its processes to pick the new link up, with its running config "
+            "(about 30 seconds)" % n)
     vms = [cn[n] for n in nodes if _node_kind(doc, n) in ROUTERS]
     if vms:
         log("  booting %s" % ", ".join(n for n in nodes if cn[n] in vms))
@@ -965,12 +1040,18 @@ def _add_exec(lab, node, cmds, log):
     log("  %s: topology exec: + %s" % (node, "; ".join(new)))
 
 
+def _node_image(doc, node):
+    topo = doc.get("topology") or {}
+    n = (topo.get("nodes") or {}).get(node) or {}
+    for src in (n, (topo.get("kinds") or {}).get(n.get("kind")) or {}, topo.get("defaults") or {}):
+        if src.get("image"):
+            return src["image"]
+    return None
+
+
 def _node_platform(lab, doc, node):
     import devcfg
-    n = ((doc.get("topology") or {}).get("nodes") or {}).get(node) or {}
-    kind = _node_kind(doc, node)
-    image = n.get("image") or (((doc.get("topology") or {}).get("kinds") or {}).get(kind) or {}).get("image")
-    return devcfg.platform_of(kind, image)
+    return devcfg.platform_of(_node_kind(doc, node), _node_image(doc, node))
 
 
 def _startup_of(lab, node):
@@ -995,9 +1076,15 @@ def configure_links(lab_index_fn, lab_id, ch, log):
             kind = _node_kind(doc, n)
             c = _container(lab, n)
             plat = _node_platform(lab, doc, n)
+            own = kind in ("cumulus_cvx", "sonic-vs")      # the address is in its own file by now
+            if kind == "cumulus_cvx" and c:
+                _run([DOCKER, "exec", c["name"], "ifreload", "-a"], timeout=60)
+            if own and not l.get("igp"):
+                log("  %s: %s on %s" % (n, addr, iface_name(kind, port_num(p))))
+                continue
             if plat in devcfg.EXEC_PLATFORMS and c:
                 cur = devcfg.running_config(lab_index_fn(), lab_id, n)["text"]
-                if plat == "frr":
+                if plat == "frr" and not own:
                     # FRR has no MTU command: match the node's other data ports
                     # (clab leaves veths at 9500, IOS peers pad IS-IS hellos to 1500)
                     rc, out, _ = _ns(_cname(lab, n), IP, "-o", "link")
@@ -1010,7 +1097,9 @@ def configure_links(lab_index_fn, lab_id, ch, log):
                     _add_exec(lab_index_fn().get(lab_id), n,
                               (["ip link set %s mtu %d" % (p, min(mtus))] if mtus else [])
                               + ["sysctl -w net.mpls.conf.%s.input=1" % p], log)
-                text = exec_link_config(plat, cur, p, addr, l.get("igp"))
+                text = exec_link_config(plat, cur, iface_name(kind, port_num(p)) if own else p, addr, l.get("igp"))
+                if own:
+                    text = re.sub(r"^ ip address .*\n", "", text, flags=re.M)
                 r = devcfg.push_config(lab_index_fn(), lab_id, n, text, save_startup_after=True)
                 log("  %s: %s" % (n, ("%s configured on %s and saved" % (addr, p)) if r.get("ok")
                                   else "configuration errors: " + "; ".join(r.get("errors") or [])))

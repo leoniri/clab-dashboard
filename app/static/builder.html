@@ -69,6 +69,7 @@ details.more>summary{font-size:12px;color:var(--accent-ink);cursor:pointer;margi
 .pcard.k-lin .head svg{color:var(--lin)} .pcard.k-frr .head svg{color:var(--frr)} .pcard.k-srl .head svg{color:var(--srl)}
 .pcard.k-xe .head{background:var(--xe-soft);border-color:transparent} .pcard.k-xr .head{background:var(--xr-soft);border-color:transparent}
 .pcard.k-nx .head{background:var(--nx-soft);border-color:transparent} .pcard.k-lin .head{background:var(--lin-soft);border-color:transparent}
+.pcard.k-oth .head svg{color:var(--oth)} .pcard.k-oth .head{background:var(--oth-soft);border-color:transparent}
 .pcard.k-frr .head{background:var(--frr-soft);border-color:transparent} .pcard.k-srl .head{background:var(--srl-soft);border-color:transparent}
 .pcard .txt{min-width:0;flex:1}
 .pcard .os{font-size:13px;font-weight:600;display:flex;align-items:center;gap:6px}
@@ -101,6 +102,7 @@ details.more>summary{font-size:12px;color:var(--accent-ink);cursor:pointer;margi
 .insp-h.k-xe .ic{color:var(--xe);background:var(--xe-soft)} .insp-h.k-xr .ic{color:var(--xr);background:var(--xr-soft)}
 .insp-h.k-nx .ic{color:var(--nx);background:var(--nx-soft)} .insp-h.k-lin .ic{color:var(--lin);background:var(--lin-soft)}
 .insp-h.k-frr .ic{color:var(--frr);background:var(--frr-soft)} .insp-h.k-srl .ic{color:var(--srl);background:var(--srl-soft)}
+.insp-h.k-oth .ic{color:var(--oth);background:var(--oth-soft)}
 .insp-h .ic.lnk{color:var(--accent)}
 .insp-h b{display:block;font:600 15px var(--font-display);letter-spacing:-.01em}
 .insp-h span{display:block;font:11px var(--font-mono);color:var(--muted)}
@@ -131,6 +133,7 @@ details.more>summary{font-size:12px;color:var(--accent-ink);cursor:pointer;margi
 .node .ico{pointer-events:none}
 .node.k-xe .ico{color:var(--xe)} .node.k-xr .ico{color:var(--xr)} .node.k-lin .ico{color:var(--lin)}
 .node.k-nx .ico{color:var(--nx)} .node.k-frr .ico{color:var(--frr)} .node.k-srl .ico{color:var(--srl)}
+.node.k-oth .ico{color:var(--oth)}
 .node.sel .ico{filter:drop-shadow(0 0 6px color-mix(in srgb,var(--accent) 55%,transparent))}
 .node text.nm{font:600 13px var(--font-mono);fill:var(--ink);pointer-events:none}
 .node.sel text.nm{fill:var(--accent-ink)}
@@ -478,6 +481,7 @@ function kindClass(kind){
        : kind === "cisco_n9kv" ? "k-nx"
        : kind === "frr" ? "k-frr"
        : kind === "nokia_srlinux" ? "k-srl"
+       : /^(cumulus_cvx|sonic-vs|gobgp|snort)$/.test(kind) ? "k-oth"
        : kind === "linux" ? "k-lin" : "k-xe";
 }
 function kindTag(kind){
@@ -485,6 +489,10 @@ function kindTag(kind){
        : kind === "cisco_n9kv" ? ["nx","NX-OS"]
        : kind === "frr" ? ["frr","FRR"]
        : kind === "nokia_srlinux" ? ["srl","SR Linux"]
+       : kind === "cumulus_cvx" ? ["oth","Cumulus"]
+       : kind === "sonic-vs" ? ["oth","SONiC"]
+       : kind === "gobgp" ? ["oth","GoBGP"]
+       : kind === "snort" ? ["oth","Snort"]
        : kind === "linux" ? ["lin","Linux"] : ["xe","IOS-XE"];
 }
 
@@ -493,7 +501,7 @@ function guessRole(name){
   return /^ce/.test(name) ? "CE" : /^pe/.test(name) ? "PE" : /^rr/.test(name) ? "RR" : "P";
 }
 function roleOf(n){ return n.role || guessRole(n.name); }
-function isRouter(n){ return n.kind !== "linux"; }
+function isRouter(n){ return n.kind !== "linux" && n.kind !== "snort"; }
 function bgpOn(){ return $("f_bgp").value !== "off"; }
 function coreAsn(){ return parseInt($("f_asn").value, 10) || 65000; }
 // effective AS per node id: explicit value, else core AS, else 65101.. for CEs
@@ -638,14 +646,15 @@ function restorePrevious(){
 // ---------- palette ----------
 // Grouped by vendor; a filter box narrows it. Images without a template sit
 // in a collapsed "other" group and cannot be dragged.
-var VGROUP = {Cisco:"Cisco", Nokia:"Nokia", FRRouting:"Open source"};
+var VGROUP = {Cisco:"Cisco", Nokia:"Nokia", NVIDIA:"NVIDIA", FRRouting:"Open source", SONiC:"Open source",
+              GoBGP:"Open source", Snort:"Open source"};
 function vendorGroup(im){
   if (VGROUP[im.vendor]) return VGROUP[im.vendor];
   return im.kind === "linux" ? "Hosts & tools" : (im.vendor && im.vendor !== "-" ? im.vendor : "Hosts & tools");
 }
 function loadImages(){
   fetch("api/images").then(function(r){ return r.json(); }).then(function(d){
-    var ORDER = {cisco_c8000v:1, cisco_csr1000v:2, cisco_xrd_vrouter:3, cisco_xrd:3.5, cisco_n9kv:4, nokia_srlinux:5, frr:6, linux:9};
+    var ORDER = {cisco_c8000v:1, cisco_csr1000v:2, cisco_xrd_vrouter:3, cisco_xrd:3.5, cisco_n9kv:4, nokia_srlinux:5, cumulus_cvx:5.5, frr:6, "sonic-vs":6.2, gobgp:6.4, snort:6.6, linux:9};
     images = (d.images || []).slice().sort(function(a, b){
       return (ORDER[a.kind] || 20) - (ORDER[b.kind] || 20) || a.image.localeCompare(b.image); });
     renderPalette();
@@ -683,7 +692,8 @@ function renderPalette(){
     card.appendChild(tx);
     if (im.note) card.appendChild(el("span","note-dot"));
     card.title = im.image + "\n" + (im.supported
-      ? (im.configurable ? "startup config generated" : im.addressing_only ? "addresses only, no routing" : "no config")
+      ? (im.configurable ? "startup config generated" : im.addressing_only ? "addresses only, no routing"
+         : im.kind === "snort" ? "rules file and inline setup generated" : "no config")
       : "no template for this image") + (im.note ? "\n\n" + im.note : "")
       + (im.supported ? "\n\ndrag onto the canvas, or double-click" : "");
     if (im.supported){
@@ -718,7 +728,8 @@ function nodeById(id){
   return null;
 }
 function nextName(kind){
-  var p = kind === "linux" ? "h" : "r";
+  // the name decides the BGP role: rrN becomes a route reflector, GoBGP's usual job
+  var p = {linux:"h", gobgp:"rr", snort:"ips", "sonic-vs":"sonic", cumulus_cvx:"cumulus"}[kind] || "r";
   var used = {};
   model.nodes.forEach(function(n){ used[n.name] = 1; });
   var i = 1;

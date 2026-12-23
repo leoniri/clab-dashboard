@@ -831,6 +831,7 @@ function platformIf(kind, image, ifn, nic){
   if(s && kind==="nokia_srlinux") return "ethernet-1/"+s[1];
   var c=/^Gi0-0-0-(\d+)$/.exec(ifn||"");
   if(c && kind==="cisco_xrd") return "GigabitEthernet0/0/0/"+c[1];
+  if(kind==="sonic-vs" && /^eth[1-9]\d*$/.test(ifn||"")) return "Ethernet"+4*(+ifn.slice(3)-1);
   var m=/^eth(\d+)$/.exec(ifn||"");
   if(!m) return ifn||"";
   var n=+m[1];
@@ -2996,9 +2997,9 @@ function renderLabPanel(box){
   box.appendChild(dl);
   var ks=el("div","kinds");
   Object.keys(lab.kinds||{}).sort().forEach(function(k){
-    var img=((lab.nodes||[]).filter(function(n){ return n.kind===k; })[0]||{}).image;
-    var t=el("span","tag "+UI.kindClass(k,img)); t.title=k;
-    t.appendChild(el("i")); t.appendChild(el("b",null,lab.kinds[k]+"×")); t.appendChild(document.createTextNode(UI.kindLabel(k,img)));
+    // the server already counts FRR, GoBGP and Snort apart from plain linux
+    var t=el("span","tag "+UI.kindClass(k)); t.title=k;
+    t.appendChild(el("i")); t.appendChild(el("b",null,lab.kinds[k]+"×")); t.appendChild(document.createTextNode(UI.kindLabel(k)));
     ks.appendChild(t);
   });
   if(ks.children.length) box.appendChild(ks);
@@ -3012,7 +3013,8 @@ function renderLabPanel(box){
 
 function kindLabel(n){
   if(n.kind==="linux" && isFrrImage(n.image)) return "FRR";
-  return {cisco_c8000v:"IOS-XE · c8000v", cisco_csr1000v:"IOS-XE · csr1000v", cisco_xrd_vrouter:"IOS-XR · XRd", cisco_xrd:"IOS-XR · XRd control plane",
+  if(/^(GoBGP|Snort)$/.test(UI.kindLabel(n.kind, n.image))) return UI.kindLabel(n.kind, n.image);
+  return {"sonic-vs":"SONiC · FRR", cumulus_cvx:"Cumulus Linux", cvx:"Cumulus Linux", cisco_c8000v:"IOS-XE · c8000v", cisco_csr1000v:"IOS-XE · csr1000v", cisco_xrd_vrouter:"IOS-XR · XRd", cisco_xrd:"IOS-XR · XRd control plane",
           cisco_n9kv:"NX-OS · n9kv", nokia_srlinux:"SR Linux", linux:"Linux"}[n.kind] || n.kind;
 }
 // everything the map card summarises, in full
@@ -3577,13 +3579,14 @@ document.addEventListener("keydown",function(e){
 // Changes are staged on the canvas (new = dashed blue, removed = dashed red),
 // then reviewed: the server says how each one will be applied to a running
 // lab (live / restart one router / redeploy) before anything happens.
-var ROUTER_KINDS = {cisco_c8000v:{max:9}, cisco_csr1000v:{max:9}, cisco_xrd_vrouter:{max:32}, cisco_xrd:{max:32}, cisco_n9kv:{max:64}};
+var ROUTER_KINDS = {cisco_c8000v:{max:9}, cisco_csr1000v:{max:9}, cisco_xrd_vrouter:{max:32}, cisco_xrd:{max:32}, cisco_n9kv:{max:64},
+                    "sonic-vs":{max:32}};
 // nodes whose config the dashboard can read, push and save
 function canConfigure(n){
-  return !!(ROUTER_KINDS[n.kind] || n.kind==="nokia_srlinux" || n.kind==="frr"
+  return !!(ROUTER_KINDS[n.kind] || n.kind==="nokia_srlinux" || n.kind==="frr" || /^(cumulus_)?cvx$/.test(n.kind)
             || (n.kind==="linux" && isFrrImage(n.image)));
 }
-function portName(n, i){ return n.kind==="cisco_xrd" ? "Gi0-0-0-"+(i-1) : (n.kind==="nokia_srlinux" ? "e1-" : "eth") + i; }
+function portName(n, i){ return n.kind==="cisco_xrd" ? "Gi0-0-0-"+(i-1) : (n.kind==="nokia_srlinux" ? "e1-" : /^(cumulus_)?cvx$/.test(n.kind) ? "swp" : "eth") + i; }
 var editing = false, ldrag = null, portInfo = {}, subnets = [], images = [];
 
 function startLinkDrag(e, n){
@@ -3645,7 +3648,7 @@ stage.addEventListener("drop",function(e){
 });
 
 function nextName(kind){
-  var pre = kind==="linux" ? "h" : "r", used={};
+  var pre = {linux:"h", gobgp:"rr", snort:"ips", "sonic-vs":"sonic", cumulus_cvx:"cumulus"}[kind] || "r", used={};
   nodes.forEach(function(n){ used[n.name]=1; });
   for(var i=1;;i++) if(!used[pre+i]) return pre+i;
 }

@@ -36,6 +36,7 @@ import time
 
 import devcfg
 import linkctl
+import nosconf
 import srstate
 
 FAST = 3.0
@@ -57,6 +58,8 @@ def node_kind(lab, node):
 
 
 def to_port(platform, ifname, kind=None):
+    if kind == "sonic-vs":
+        return nosconf.sonic_eth(ifname)
     port = _to_port(platform, ifname)
     # XRd Control Plane: containerlab calls the port Gi0-0-0-N, counted from 0
     if kind == "cisco_xrd" and port:
@@ -67,7 +70,7 @@ def to_port(platform, ifname, kind=None):
 def _to_port(platform, ifname):
     s = (ifname or "").strip()
     if platform == "frr":
-        m = re.match(r"^(eth\d+)", s)
+        m = re.match(r"^(eth\d+|swp\d+)", s)          # swpN: Cumulus
         return m.group(1) if m else None
     if platform == "srl":
         m = re.match(r"^ethernet-1/(\d+)", s)
@@ -274,6 +277,59 @@ def collect_ios(conn, platform):
     return igp, bgp, ips + ips6
 
 
+def parse_isis_frr(text):
+    """FRR `show isis neighbor` (before 8.x it had no json): System Id Interface L State ..."""
+    out = []
+    for line in text.splitlines():
+        f = line.split()
+        if len(f) >= 4 and f[2] in ("1", "2", "3") and f[3] in ("Up", "Down", "Initializing"):
+            out.append({"proto": "isis", "peer": f[0], "iface": f[1], "state": f[3]})
+    return out
+
+
+BGP_STATES = {1: "Idle", 2: "Connect", 3: "Active", 4: "OpenSent", 5: "OpenConfirm", 6: "Established"}
+
+
+def collect_gobgp(conn, cname):
+    """GoBGP: its neighbours through its own CLI, its addresses from the netns
+    (the image has neither a shell nor `ip`)."""
+    rc, out = conn.exec(["gobgp", "neighbor", "-j"], timeout=15)
+    try:
+        peers = json.loads(out) if rc == 0 else []
+    except ValueError:
+        peers = []
+    if rc != 0:
+        raise RuntimeError(out.strip()[:160] or "gobgp did not answer")
+    bgp, now = [], time.time()
+    for p in peers or []:
+        st, conf = p.get("state") or {}, p.get("conf") or {}
+        up = (((p.get("timers") or {}).get("state") or {}).get("uptime") or {}).get("seconds")
+        fams = p.get("afi_safis") or []
+        state = BGP_STATES.get(st.get("session_state"), "?")
+        bgp.append({"peer_ip": norm_ip(st.get("neighbor_address") or conf.get("neighbor_address")),
+                    "asn": conf.get("peer_asn"), "state": state,
+                    "pfx": sum(int((f.get("state") or {}).get("received") or 0) for f in fams),
+                    "uptime": _hms(now - up) if up and state == "Established" else None,
+                    "af": ", ".join(GOBGP_AF.get((((f.get("config") or {}).get("family") or {}).get("afi"),
+                                                  ((f.get("config") or {}).get("family") or {}).get("safi")), "other")
+                                    for f in fams) or "ipv4",
+                    "vrf": None, "desc": conf.get("description")})
+    pid = linkctl._pid(cname)
+    text = linkctl._run([linkctl.NSENTER, "-t", str(pid), "-n", linkctl.IP, "-o", "addr"], timeout=10)[1]
+    ips = sorted(set(re.findall(r"inet (%s)/" % IP_RE, text)) - {"127.0.0.1"})
+    ips += sorted(parse_ips6(" ".join(re.findall(r"inet6 (\S+)", text))))
+    return [], bgp, ips
+
+
+GOBGP_AF = {(1, 1): "ipv4Unicast", (2, 1): "ipv6Unicast", (1, 128): "ipv4Vpn", (2, 128): "ipv6Vpn",
+            (25, 70): "l2VpnEvpn", (1, 4): "ipv4LabeledUnicast"}
+
+
+def _hms(s):
+    s = int(max(0, s))
+    return "%02d:%02d:%02d" % (s // 3600, s // 60 % 60, s % 60) if s < 86400 else "%dd%02dh" % (s // 86400, s // 3600 % 24)
+
+
 def _vtysh_json(conn, cmd):
     rc, out = conn.exec(["vtysh", "-c", cmd], timeout=20)
     try:
@@ -290,6 +346,8 @@ def collect_frr(conn, cname):
             if c.get("adj"):
                 igp.append({"proto": "isis", "peer": c["adj"], "iface": c.get("interface"),
                             "state": c.get("state") or "?"})
+    if not d:
+        igp += parse_isis_frr(conn.exec(["vtysh", "-c", "show isis neighbor"], timeout=20)[1])
     d = _vtysh_json(conn, "show ip ospf neighbor json")
     for rid, lst in (d.get("neighbors") or {}).items():
         for n in lst if isinstance(lst, list) else [lst]:
@@ -493,6 +551,8 @@ class LabPoller(threading.Thread):
         jobs = {}
         for n in lab.get("nodes") or []:
             plat = devcfg.platform_of(n.get("kind"), n.get("image"))
+            if not plat and nosconf.tool_of(n.get("kind"), n.get("image")) == "gobgp":
+                plat = "gobgp"
             c = next((c for c in lab.get("containers") or [] if c.get("short") == n["name"]), None)
             if not plat or not c or c.get("state") != "running":
                 self.proto.pop(n["name"], None)
@@ -516,7 +576,9 @@ class LabPoller(threading.Thread):
 
     def _node(self, lab, name, c, plat):
         try:
-            if plat in devcfg.EXEC_PLATFORMS:
+            if plat == "gobgp":
+                igp, bgp, ips = collect_gobgp(devcfg.ExecConn(c["name"], plat), c["name"])
+            elif plat in devcfg.EXEC_PLATFORMS:
                 conn = devcfg.ExecConn(c["name"], plat)
                 igp, bgp, ips = (collect_frr if plat == "frr" else collect_srl)(conn, c["name"])
                 self._sr(name, conn, plat)

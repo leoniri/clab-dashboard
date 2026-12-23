@@ -105,7 +105,8 @@ def node_costs(platform, run, igp, kind=None):
             raw = {k: v.get("cost") for k, v in d.items() if isinstance(v, dict) and v.get("cost") is not None}
         else:
             raw = _isis_blocks(run("show isis interface detail"), r"^\s*Interface: (\S+?),", r"Metric:\s*(\d+)")
-        return {k: int(v) for k, v in raw.items() if re.match(r"^eth\d+$", k)}
+        return {livestate.to_port(platform, k, kind): int(v) for k, v in raw.items()
+                if livestate.to_port(platform, k, kind)}
     return {}
 
 

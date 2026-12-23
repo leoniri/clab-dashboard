@@ -19,6 +19,7 @@ import os
 import re
 import subprocess
 import sys
+import nosconf
 import sysbin
 
 CLAB = sysbin.find("clab", "containerlab")
@@ -101,6 +102,44 @@ def credentials(topo_path, lab, container):
         return DEFAULT_USER, DEFAULT_PASS
 
 
+def gobgp_prompt(target):
+    """The GoBGP image has no shell: a prompt that runs its CLI, one command at a time."""
+    import shlex
+    try:
+        import readline  # noqa: F401 - history and editing
+    except ImportError:
+        pass
+    print("GoBGP on %s. Type a gobgp command, for example:\n"
+          "  neighbor                          sessions\n"
+          "  neighbor 10.0.0.1 adj-in          routes received from one neighbour\n"
+          "  global rib                        all routes (add: -a vpnv4)\n"
+          "  global rib add -a ipv4 192.0.2.0/24   originate a route\n"
+          "  help, exit" % target)
+    while True:
+        try:
+            line = input("gobgp> ").strip()
+        except KeyboardInterrupt:
+            print()
+            continue
+        except EOFError:
+            print()
+            return
+        if line in ("exit", "quit"):
+            return
+        try:
+            argv = shlex.split(line)
+        except ValueError as exc:
+            print(exc)
+            continue
+        if argv[:1] == ["gobgp"]:
+            argv = argv[1:]
+        if argv:
+            try:
+                subprocess.run([DOCKER, "exec", "-i", target, "gobgp"] + argv, stdin=subprocess.DEVNULL)
+            except KeyboardInterrupt:
+                print()
+
+
 def main():
     args = [a for a in sys.argv[1:] if a.strip()]
     if len(args) != 1:
@@ -123,6 +162,11 @@ def main():
         shell = ["sr_cli"]
     elif kind == "linux" and FRR_IMAGE_RE.search(image):
         shell = ["vtysh"]
+    elif kind == "sonic-vs":              # show / config / vtysh are commands of its shell
+        shell = ["bash"]
+    elif nosconf.tool_of(kind, image) == "gobgp":
+        gobgp_prompt(target)
+        return
     elif kind == "linux":
         shell = ["sh", "-c", "command -v bash >/dev/null && exec bash || exec sh"]
     if shell:

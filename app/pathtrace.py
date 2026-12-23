@@ -39,6 +39,7 @@ import time
 import devcfg
 import livestate
 import linkctl
+import nosconf
 
 MAX_HOPS = 24               # links crossed
 MAX_STEPS = 64              # lookups along one path (several per router: shift, decap, ...)
@@ -586,10 +587,18 @@ class Tracer:
             return parse_nxos_route(self.run(node, "show ip route %s%s" % (target, (" vrf %s" % vrf) if vrf else "")))
         raise TraceError("%s (%s) cannot be traced through" % (node, self.nodes.get(node, {}).get("kind")))
 
+    def inline(self, node):
+        """Snort with two links passes packets through; it has no routes to read."""
+        n = self.nodes.get(node) or {}
+        if nosconf.tool_of(n.get("kind"), n.get("image")) != "snort":
+            return False
+        ports = {l[s + "_if"] for l in self.lab.get("links") or [] for s in ("a", "b") if l[s] == node}
+        return {"eth1", "eth2"} <= ports
+
     def link_out(self, node, out_if):
         """(link, far node, far port) for an outgoing platform interface."""
         plat = self.platform(node)
-        port = out_if if plat in ("linux", "frr") else livestate.to_port(plat, out_if, self.nodes[node].get("kind"))
+        port = out_if if plat in ("linux", "frr") and self.nodes[node].get("kind") != "sonic-vs" else livestate.to_port(plat, out_if, self.nodes[node].get("kind"))
         for l in self.lab.get("links") or []:
             if l["a"] == node and l["a_if"] == port:
                 return l, l["b"], l["b_if"]
@@ -668,6 +677,16 @@ class Tracer:
                             forks.append((here, [dict(h) for h in hops[:n0]], alt))
                 force = None
                 return p, [x for x in paths if x is not p]
+
+            # ---- Snort on the wire: out of the other port, untouched
+            if self.inline(node) and st["in_port"] in ("eth1", "eth2"):
+                out = "eth2" if st["in_port"] == "eth1" else "eth1"
+                hop["action"] = "inspected by Snort (inline)"
+                r = self._send(st, hop, node, {"out_if": out, "nh": None}, [], {"paths": []})
+                if r:
+                    return hops, r
+                links += 1
+                continue
 
             # ---- MPLS: the top label
             if enc and enc["t"] == "mpls":
@@ -997,7 +1016,7 @@ class Tracer:
     def _platform_if(self, node, port):
         import topoedit
         plat = self.platform(node)
-        if plat in ("linux", "frr"):
+        if plat in ("linux", "frr") and self.nodes[node].get("kind") != "sonic-vs":
             return port
         name = topoedit.node_iface(self.lab, node, self.nodes[node]["kind"], port)
         if plat == "cisco_xr":
@@ -1069,10 +1088,11 @@ def node_addresses(lab, poller, node, t=None):
         plat = t.platform(node)
         try:
             if plat in ("linux", "frr"):
-                lo4 = re.findall(r"inet (%s)/" % IP_RE, t.nsrun(node, [linkctl.IP, "-4", "-o", "addr", "show", "dev", "lo"]))
+                lo = "Loopback0" if t.nodes[node].get("kind") == "sonic-vs" else "lo"
+                lo4 = re.findall(r"inet (%s)/" % IP_RE, t.nsrun(node, [linkctl.IP, "-4", "-o", "addr", "show", "dev", lo]))
                 lo4 = [ip for ip in lo4 if not ip.startswith("127.")]
                 lo6 = sorted(parse_ips6(" ".join(re.findall(r"inet6 (\S+)", t.nsrun(
-                    node, [linkctl.IP, "-6", "-o", "addr", "show", "dev", "lo"])))))
+                    node, [linkctl.IP, "-6", "-o", "addr", "show", "dev", lo])))))
             elif plat in ("cisco_xe", "cisco_xr", "cisco_nxos"):
                 cmd = {"cisco_xe": "show ip interface brief", "cisco_xr": "show ipv4 vrf all interface brief",
                        "cisco_nxos": "show ip interface brief vrf all"}[plat]

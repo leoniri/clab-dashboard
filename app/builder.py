@@ -12,6 +12,9 @@ import ipaddress
 import re
 import subprocess
 import sysbin
+import yaml
+
+import nosconf
 
 DOCKER = sysbin.find("docker")
 
@@ -75,6 +78,28 @@ KINDS = {
         "port": "e1-%d", "mgmt_in_config": False, "ram_mb": 2048, "services": "bgp",
         "env": {},
     },
+    # The four below need several files each; nosconf.py writes them.
+    # services "bgp": addressing, IS-IS/OSPF and BGP, but no MPLS dataplane.
+    "cumulus_cvx": {
+        "os": "Cumulus Linux", "vendor": "NVIDIA", "if_style": "swp", "configure": True,
+        "port": "swp%d", "mgmt_in_config": False, "ram_mb": 768, "services": "bgp",
+        "addr_in_frr": False, "env": {},
+    },
+    "sonic-vs": {
+        "os": "SONiC", "vendor": "SONiC", "if_style": "sonic", "configure": True,
+        "mgmt_in_config": False, "ram_mb": 512, "services": "bgp",
+        "addr_in_frr": False, "lo_if": "Loopback0", "max_ports": 32, "env": {},
+    },
+    "gobgp": {
+        # BGP and nothing else: iBGP on its link address, never in the IGP
+        "os": "GoBGP", "vendor": "GoBGP", "if_style": "eth", "configure": True,
+        "clab_kind": "linux", "mgmt_in_config": False, "ram_mb": 64, "bgp_only": True, "env": {},
+    },
+    "snort": {
+        # two links: a transparent IPS on the wire between both neighbours
+        "os": "Snort", "vendor": "Snort", "if_style": "eth", "configure": "inline",
+        "clab_kind": "linux", "mgmt_in_config": False, "ram_mb": 256, "env": {},
+    },
     "linux": {
         "os": "Linux", "vendor": "-", "if_style": "eth", "configure": "exec",
         "mgmt_in_config": False, "ram_mb": 256, "env": {},
@@ -111,10 +136,18 @@ IMAGE_HINTS = [
      "FRR: addressing, IS-IS/OSPF, SR-MPLS, BGP and L3VPN templates"),
     (r"nokia/srlinux",             "nokia_srlinux",
      "SR Linux: addressing, IS-IS/OSPF and BGP templates (no MPLS in the free container)"),
+    (r"(^|/)gobgp",                "gobgp",
+     "GoBGP: BGP only - a route reflector, or an eBGP peer with its own AS"),
+    (r"^vrnetlab/.*sonic",         None,                "SONiC VM - no config template here"),
+    (r"sonic",                     "sonic-vs",
+     "SONiC virtual switch (docker-sonic-vs): addressing, IS-IS/OSPF and BGP templates"),
+    (r"networkop/cx|cumulus",      "cumulus_cvx",
+     "Cumulus Linux: addressing, IS-IS/OSPF and BGP templates"),
+    (r"(^|/)snort3?(:|$)",         "snort",
+     "Snort 3: put it between two nodes and it inspects (and can block) what passes"),
     (r"^alpine",                   "linux",             None),
     (r"^ubuntu|^debian",           "linux",             None),
     (r"traffic-generator",         "linux",             None),
-    (r"sonic",                     None,                "SoNiC - no config template here"),
 ]
 
 
@@ -174,6 +207,10 @@ def iface_name(style, eth_index):
         return "Ethernet1/%d" % eth_index
     if style == "srl":
         return "ethernet-1/%d" % eth_index
+    if style == "swp":
+        return "swp%d" % eth_index
+    if style == "sonic":
+        return nosconf.sonic_port(eth_index)
     return "eth%d" % eth_index
 
 
@@ -504,7 +541,8 @@ def linux_exec(node, opts):
     cmds = []
     for itf in node["ifaces"]:
         cmds.append("ip addr add %s/%d dev %s" % (itf["ip"], itf["prefix"], itf["name"]))
-        cmds.append("ip link set %s up" % itf["name"])
+        # routers on the other end drop what is larger than their own MTU
+        cmds.append("ip link set %s mtu %d up" % (itf["name"], opts["mtu"]))
     cmds.append("ip addr add %s/32 dev lo" % node["loopback"])
     # reach the rest of the lab through the first router it hangs off; the
     # default route stays on the management network
@@ -624,11 +662,15 @@ def _bgp_frr(node):
     for n in b["ibgp"]:
         L += [" neighbor %s remote-as %d" % (n["ip"], b["asn"]),
               " neighbor %s description iBGP %s" % (n["ip"], n["peer"]),
-              " neighbor %s update-source lo" % n["ip"]]
+              " neighbor %s update-source %s" % (n["ip"], node["meta"].get("lo_if", "lo"))]
+        if node["kind"] != "frr":       # retry soon: these boot slower than their neighbours
+            L.append(" neighbor %s timers connect 10" % n["ip"])
     glob_ebgp = [e for e in b["ebgp"] if not e["vrf"]]
     for e in glob_ebgp:
         L += [" neighbor %s remote-as %d" % (e["ip"], e["asn"]),
               " neighbor %s description eBGP %s" % (e["ip"], e["peer"])]
+        if node["kind"] != "frr":       # retry soon: these boot slower than their neighbours
+            L.append(" neighbor %s timers connect 10" % e["ip"])
     L.append(" !")
     if b["af_ipv4"]:
         L.append(" address-family ipv4 unicast")
@@ -688,16 +730,20 @@ def cfg_frr(node, igp, opts):
          "!"]
     for v in node.get("vrfs", []):
         L += ["vrf %s" % v["name"], "exit-vrf", "!"]
-    L += ["interface lo", " ip address %s/32" % node["loopback"]]
+    # Cumulus and SONiC keep the addresses in their own configuration
+    own = node["meta"].get("addr_in_frr", True)
+    L.append("interface %s" % node["meta"].get("lo_if", "lo"))
+    if own and node["loopback"]:
+        L.append(" ip address %s/32" % node["loopback"])
     if run_igp and igp == "isis":
         L += [" ip router isis %s" % tag, " isis passive"]
     elif run_igp and igp == "ospf":
         L += [" ip ospf area %s" % opts["ospf_area"], " ip ospf passive"]
     L += ["exit", "!"]
     for itf in node["ifaces"]:
-        L += ["interface %s" % itf["name"],
-              " description to %s" % itf["peer"],
-              " ip address %s/%d" % (itf["ip"], itf["prefix"])]
+        L += ["interface %s" % itf["name"], " description to %s" % itf["peer"]]
+        if own:
+            L.append(" ip address %s/%d" % (itf["ip"], itf["prefix"]))
         in_igp = run_igp and itf.get("igp", "active") is not None
         if igp == "isis" and in_igp:
             L.append(" ip router isis %s" % tag)
@@ -881,6 +927,59 @@ def _services(spec, igp):
     return svc
 
 
+def _segments(links_in, by_id):
+    """[(a, a_port, b, b_port, wires)]: the ends that share a subnet.
+
+    Normally one per link. A node that sits inline (Snort with two links) is
+    part of the wire: both its neighbours become the ends, and `wires` lists
+    the links in between. Ports are counted in link order, as drawn.
+    """
+    ends = []
+    for li, l in enumerate(links_in, start=1):
+        a, b = by_id.get(l.get("a")), by_id.get(l.get("b"))
+        _need(a is not None and b is not None, "link %d references an unknown node" % li)
+        _need(a is not b, "link %d connects %s to itself" % (li, a["name"]))
+        ends.append((a, a["_next_eth"], b, b["_next_eth"]))
+        a["_next_eth"] += 1
+        b["_next_eth"] += 1
+
+    inline = {}
+    for n in by_id.values():
+        if n["meta"]["configure"] == "inline":
+            _need(n["_next_eth"] <= 3, "%s is %s: connect it with two links to put it inline "
+                  "between two nodes, or with one link as a sensor" % (n["name"], n["meta"]["os"]))
+            if n["_next_eth"] == 3:
+                inline[n["id"]] = [i for i, e in enumerate(ends) if n in (e[0], e[2])]
+
+    def walk(i, node):
+        """Follow the wire from link i through inline nodes to its end."""
+        path = []
+        while node["id"] in inline:
+            i = next(k for k in inline[node["id"]] if k != i)
+            _need(i not in path and i != start, "%s and the other inline nodes only connect to "
+                  "each other - an inline node needs a node at each end" % node["name"])
+            path.append(i)
+            node = ends[i][2] if ends[i][0] is node else ends[i][0]
+        return path, node
+
+    done, out = set(), []
+    for start, (a, ea, b, eb) in enumerate(ends):
+        if start in done:
+            continue
+        left, a_end = walk(start, a)
+        right, b_end = walk(start, b)
+        wires = left[::-1] + [start] + right
+        done.update(wires)
+        if len(wires) > 1:
+            _need(a_end is not b_end, "both ends of the wire through an inline node lead to %s"
+                  % a_end["name"])
+            first, last = ends[wires[0]], ends[wires[-1]]
+            ea = first[1] if first[0] is a_end else first[3]
+            eb = last[1] if last[0] is b_end else last[3]
+        out.append((a_end, ea, b_end, eb, [ends[i] for i in wires]))
+    return out
+
+
 def generate(spec):
     """spec -> {"files": {name: text}, "summary": {...}, "warnings": [...]}"""
     warnings = []
@@ -906,6 +1005,7 @@ def generate(spec):
         "isis_area": (spec.get("isis_area") or "49.0001").strip(),
         "ospf_pid": str(spec.get("ospf_pid") or 1),
         "ospf_area": str(spec.get("ospf_area") or 0),
+        "igp": igp,
         "mtu": int(spec.get("mtu") or 1500),
         "srgb_lo": svc["srgb_lo"], "srgb_hi": svc["srgb_hi"],
     }
@@ -974,6 +1074,7 @@ def generate(spec):
             "mgmt_ip": str(mg),
             "mgmt_mask": str(mgmt_net.netmask),
             "mgmt_prefix": mgmt_net.prefixlen,
+            "mgmt_gw": str(mgmt_net.network_address + 1),
             "x": n.get("x", 0), "y": n.get("y", 0),
             "ifaces": [],
             "_next_eth": 1,
@@ -1017,7 +1118,11 @@ def generate(spec):
                   "CE %s uses the core AS %d - give it its own AS" % (n["name"], core_asn))
         # core = inside the provider IGP. Without BGP, every router is.
         n["core"] = n["router"] and (not bgp_on or (n["role"] != "CE" and n["asn"] == core_asn))
-        n["run_igp"] = n["core"] and igp != "none"
+        bgp_only = bool(n["meta"].get("bgp_only"))
+        n["run_igp"] = n["core"] and igp != "none" and not bgp_only
+        if bgp_only and not bgp_on:
+            warnings.append("%s is %s, which speaks only BGP - switch BGP on to give it neighbours"
+                            % (n["name"], n["meta"]["os"]))
         if n["meta"].get("services") is False and n["router"]:
             _need(not (svc["sr"] or bgp_on),
                   "%s is %s: the builder generates addressing and IS-IS/OSPF for it, but "
@@ -1027,7 +1132,7 @@ def generate(spec):
         if n["meta"].get("services") == "bgp" and n["router"]:
             _need(not (svc["sr"] and n["run_igp"]) and not (svc["l3vpn"] and n["core"]),
                   "%s is %s: the builder generates addressing, IS-IS/OSPF and BGP for it, but "
-                  "its free container types have no MPLS dataplane, so it cannot take part in "
+                  "the container version has no MPLS dataplane, so it cannot take part in "
                   "Segment Routing or L3VPN - turn those off, or make %s a CE"
                   % (n["name"], n["meta"]["os"], n["name"]))
         n["sid"] = n["index"] if (svc["sr"] and n["run_igp"]) else None
@@ -1040,10 +1145,7 @@ def generate(spec):
     links = []
     pairs = set()
     sessions = []                   # eBGP sessions, for the summary
-    for li, l in enumerate(links_in, start=1):
-        a, b = by_id.get(l.get("a")), by_id.get(l.get("b"))
-        _need(a is not None and b is not None, "link %d references an unknown node" % li)
-        _need(a is not b, "link %d connects %s to itself" % (li, a["name"]))
+    for a, ea, b, eb, wires in _segments(links_in, by_id):
         key = tuple(sorted((a["id"], b["id"])))
         if key in pairs:
             warnings.append("more than one link between %s and %s - each gets its "
@@ -1058,19 +1160,19 @@ def generate(spec):
         hosts = list(sub) if link_prefix == 31 else list(sub.hosts())
         ip_a, ip_b = str(hosts[0]), str(hosts[1])
 
-        ea, eb = a["_next_eth"], b["_next_eth"]
-        a["_next_eth"] += 1
-        b["_next_eth"] += 1
-
         # An IGP adjacency only makes sense when we configure both ends and
         # both sit in the provider core. Toward a plain host the interface
         # still joins the IGP, but passive, so the subnet is advertised and no
         # adjacency is attempted. Toward another AS it stays out of the IGP.
-        adj = a["core"] and b["core"]
+        # GoBGP never runs the IGP: its subnet is advertised like a host's.
+        adj = a["core"] and b["core"] \
+            and not a["meta"].get("bgp_only") and not b["meta"].get("bgp_only")
 
         def side_igp(me, far):
-            if me["core"] and far["core"]:
+            if adj:
                 return "active"
+            if me["core"] and far["core"]:
+                return "passive"
             if me["core"] and not far["router"]:
                 return "passive"
             return None
@@ -1100,6 +1202,7 @@ def generate(spec):
             "igp": side_igp(a, b), "vrf": vrf_a,
             "ebgp": {"ip": ip_b, "asn": b["asn"], "vrf": vrf_a, "peer": b["name"]} if ebgp else None,
             "far_router": b["router"],
+            "to_core": b["core"] and not b["meta"].get("bgp_only"),
         })
         b["ifaces"].append({
             "eth": eb, "name": iface_name(b["meta"]["if_style"], eb),
@@ -1108,19 +1211,28 @@ def generate(spec):
             "igp": side_igp(b, a), "vrf": vrf_b,
             "ebgp": {"ip": ip_a, "asn": a["asn"], "vrf": vrf_b, "peer": a["name"]} if ebgp else None,
             "far_router": a["router"],
+            "to_core": a["core"] and not a["meta"].get("bgp_only"),
         })
         if ebgp:
             sessions.append({"type": "eBGP", "a": a["name"], "b": b["name"],
                              "a_ip": ip_a, "b_ip": ip_b, "a_as": a["asn"], "b_as": b["asn"],
                              "vrf": vrf_a or vrf_b})
-        links.append({
-            "a": a["name"], "b": b["name"], "a_eth": ea, "b_eth": eb,
-            "a_if": a["ifaces"][-1]["name"], "b_if": b["ifaces"][-1]["name"],
-            "subnet": str(sub), "a_ip": ip_a, "b_ip": ip_b,
-        })
+        # one entry, unless an inline node sits on this wire
+        for x, ex, z, ez in wires:
+            links.append({
+                "a": x["name"], "b": z["name"], "a_eth": ex, "b_eth": ez,
+                "a_if": iface_name(x["meta"]["if_style"], ex),
+                "b_if": iface_name(z["meta"]["if_style"], ez),
+                "subnet": str(sub),
+                "a_ip": {a["id"]: ip_a, b["id"]: ip_b}.get(x["id"], "inline"),
+                "b_ip": {a["id"]: ip_a, b["id"]: ip_b}.get(z["id"], "inline"),
+            })
 
     for n in nodes:
-        if not n["ifaces"]:
+        most = n["meta"].get("max_ports")
+        _need(not most or n["_next_eth"] - 1 <= most,
+              "%s has more links than %s has ports (%s)" % (n["name"], n["meta"]["os"], most))
+        if n["_next_eth"] == 1:
             warnings.append("%s has no links - it will boot isolated" % n["name"])
         if n["_next_eth"] - 1 > 8 and n["meta"]["env"]:
             warnings.append("%s has %d links; most vrnetlab kinds expose 8 data "
@@ -1176,6 +1288,7 @@ def generate(spec):
                 y.append('        %s: "%s"' % (k, v))
     y.append("")
     y.append("  nodes:")
+    nos_files = {}
     for n in nodes:
         y.append("    %s:" % n["name"])
         y.append("      kind: %s" % clab_kind(n["kind"]))
@@ -1193,6 +1306,12 @@ def generate(spec):
             if n["sid"] is not None or n.get("vrfs"):
                 y.append("        net.mpls.platform_labels: 1048575")
             execs = frr_exec(n, opts)
+        elif n["kind"] in nosconf.KINDS:
+            top, more = nosconf.extras(n, opts, name,
+                                       linux_exec(n, opts) if n["ifaces"] else ())
+            nos_files.update(more)
+            y += ["      " + line for line in
+                  yaml.safe_dump(top, sort_keys=False, width=4096).splitlines()]
         elif n["kind"] == "nokia_srlinux":
             y.append("      startup-config: configs/%s.cli" % n["name"])
         elif n["meta"]["configure"] is True:
@@ -1223,10 +1342,11 @@ def generate(spec):
     y.append("")
 
     files = {"%s.clab.yml" % name: "\n".join(y)}
+    files.update(nos_files)
 
     # ---- per-node configs ----------------------------------------------
     for n in nodes:
-        if n["meta"]["configure"] is not True:
+        if n["meta"]["configure"] is not True or n["kind"] in nosconf.KINDS:
             continue
         if n["kind"] == "frr":
             files["configs/%s.frr.conf" % n["name"]] = cfg_frr(n, igp, opts)
@@ -1333,7 +1453,18 @@ def _plan_bgp(nodes, svc, vrf_index, sessions, warnings):
 
     speakers = [n for n in nodes if n["core"] and
                 (n["role"] in ("PE", "RR") or not svc["sr"] or has_global_ebgp(n)
-                 or n["vrfs"])]
+                 or n["vrfs"] or n["meta"].get("bgp_only"))]
+    for n in speakers:
+        # where the others reach it: its loopback, or for GoBGP - whose loopback
+        # nobody advertises - its address on the link to the core
+        n["bgp_addr"] = n["loopback"]
+        if n["meta"].get("bgp_only"):
+            up = next((i for i in n["ifaces"] if i["to_core"]), None)
+            if up:
+                n["bgp_addr"] = up["ip"]
+            else:
+                warnings.append("%s has no link to a router of AS %d - its iBGP sessions "
+                                "cannot come up" % (n["name"], core_asn))
     rrs = [n for n in speakers if n["role"] == "RR"]
     if svc["bgp"] == "rr":
         _need(rrs, "iBGP via route reflectors needs at least one node with role RR")
@@ -1350,7 +1481,7 @@ def _plan_bgp(nodes, svc, vrf_index, sessions, warnings):
         else:
             peers = [(p, False) for p in rrs]
         for p, client in peers:
-            ibgp.append({"ip": p["loopback"], "peer": p["name"], "rr_client": client})
+            ibgp.append({"ip": p["bgp_addr"], "peer": p["name"], "rr_client": client})
         n["bgp"] = {"asn": core_asn, "ibgp": ibgp,
                     "ebgp": [i["ebgp"] for i in n["ifaces"] if i["ebgp"]],
                     "af_ipv4": af_ipv4, "af_vpnv4": l3vpn,
@@ -1366,7 +1497,7 @@ def _plan_bgp(nodes, svc, vrf_index, sessions, warnings):
         for p in (n["bgp"] or {}).get("ibgp", []):
             if n["name"] < p["peer"] or p["peer"] not in names:
                 sessions.append({"type": "iBGP", "a": n["name"], "b": p["peer"],
-                                 "a_ip": n["loopback"], "b_ip": p["ip"],
+                                 "a_ip": n["bgp_addr"], "b_ip": p["ip"],
                                  "a_as": core_asn, "b_as": core_asn,
                                  "af": " + ".join(x for x, on in
                                                   (("ipv4", af_ipv4), ("vpnv4", l3vpn)) if on)

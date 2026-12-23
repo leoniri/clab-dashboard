@@ -63,6 +63,8 @@ SUPPORTED = {
     "cisco_xrd": "cisco_xr",
     "cisco_n9kv": "cisco_nxos",
     "nokia_srlinux": "srl",
+    # both route with FRR, inside the container
+    "cumulus_cvx": "frr", "cvx": "frr", "sonic-vs": "frr",
 }
 PLATFORM_NAMES = {"cisco_xe": "IOS-XE", "cisco_xr": "IOS-XR", "cisco_nxos": "NX-OS",
                   "frr": "FRR", "srl": "SR Linux"}
@@ -93,7 +95,7 @@ KIND_LOGINS = {
     "juniper_vmx": ("admin", "admin@123"), "juniper_vjunosrouter": ("admin", "admin@123"),
     "juniper_vjunosswitch": ("admin", "admin@123"), "juniper_vjunosevolved": ("admin", "admin@123"),
     "juniper_vsrx": ("admin", "admin@123"), "juniper_vqfx": ("admin", "admin@123"),
-    "sonic-vs": ("admin", "YourPaSsWoRd"), "cumulus_cvx": ("root", "root"),
+    "sonic-vs": ("admin", "YourPaSsWoRd"), "cumulus_cvx": ("root", "root"), "cvx": ("root", "root"),
 }
 MAX_CONFIG_BYTES = 256 * 1024
 NODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,80}$")
@@ -192,8 +194,8 @@ def resolve(lab_index, lab_id, node):
     platform = platform_of(nent.get("kind"), nent.get("image"))
     if not platform:
         raise DevError("%s is %s - device configuration is available for IOS-XE "
-                       "(c8000v, csr1000v), IOS-XR (XRd), NX-OS (n9kv), FRR and SR Linux "
-                       "nodes" % (node, nent.get("kind")))
+                       "(c8000v, csr1000v), IOS-XR (XRd), NX-OS (n9kv), FRR, Cumulus, SONiC "
+                       "and SR Linux nodes" % (node, nent.get("kind")))
     c = next((c for c in lab.get("containers") or [] if c.get("short") == node), None)
     if not c or c.get("state") != "running" or not (c.get("ipv4") or platform in EXEC_PLATFORMS):
         raise DevError("%s is not running - start the lab first" % node, 409)
@@ -733,6 +735,28 @@ def save_startup(lab, node, audit=None):
     return write_startup(lab, node, platform, text, audit)
 
 
+def _save_sonic_db(lab, node):
+    """SONiC keeps ports and addresses in CONFIG_DB, not in FRR: save that too."""
+    import nosconf
+    nent = next((n for n in lab.get("nodes") or [] if n.get("name") == node), None) or {}
+    c = next((c for c in lab.get("containers") or [] if c.get("short") == node), None)
+    if nent.get("kind") != "sonic-vs" or not c or c.get("state") != "running":
+        return None
+    ncfg, _, _, _ = _node_cfg(_topo_doc(lab), node)
+    base = os.path.dirname(lab["path"])
+    path = nosconf._bound(base, ncfg.get("binds"), nosconf.LAB + "/config_db.json")
+    if not path:
+        return None
+    rc, out = ExecConn(c["name"], "frr").exec(["sonic-cfggen", "-d", "--print-data"], timeout=60)
+    if rc != 0:
+        raise DevError("%s: CONFIG_DB could not be read: %s" % (node, out[-200:]), 502)
+    ports = [nosconf.sonic_port(int(l[s + "_if"][3:])) for l in lab.get("links") or [] for s in ("a", "b")
+             if l.get(s) == node and re.match(r"^eth[1-9]\d*$", l.get(s + "_if") or "")]
+    rel = os.path.relpath(path, os.path.normpath(base))
+    editor.write_file(lab, rel, nosconf.clean_sonic_db(out, ports), None)
+    return rel
+
+
 def write_startup(lab, node, platform, text, audit=None):
     """Write already-fetched startup text; points the topology at it if needed.
 
@@ -754,6 +778,9 @@ def write_startup(lab, node, platform, text, audit=None):
         _set_node_startup(lab, node, rel)
         res["topology_updated"] = True
     res["saved_version"] = (w or {}).get("saved_version")
+    db = _save_sonic_db(lab, node)
+    if db:
+        res["also"] = [db]
     if audit:
         audit("DEVICE-SAVE lab=%s node=%s file=%s bytes=%d previous-kept=%s"
               % (lab.get("name"), node, rel, len(text), res["saved_version"]))

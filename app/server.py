@@ -61,6 +61,7 @@ import labio
 import lanexpose
 import linkctl
 import livestate
+import nosconf
 import pathtrace
 import snapshots
 import labsave
@@ -123,6 +124,9 @@ KIND_RAM_MB = {
     "juniper_vjunosswitch": 5120,
     "juniper_vjunosrouter": 5120,
     "juniper_vmx": 8192,
+    "cumulus_cvx": 768,
+    "cvx": 768,
+    "sonic-vs": 512,
     "linux": 256,
     "bridge": 0,
     "ovs-bridge": 0,
@@ -363,7 +367,8 @@ def parse_topology(path):
             "nic": str(env.get("XRD_NIC_TYPE") or "") or None,
         })
         # FRR is kind linux to containerlab; call it what it is in the summary
-        shown = "frr" if kind == "linux" and devcfg.FRR_IMAGE_RE.search(str(image)) else kind
+        shown = "frr" if kind == "linux" and devcfg.FRR_IMAGE_RE.search(str(image)) \
+            else nosconf.tool_of(kind, image) or kind
         entry["kinds"][shown] = entry["kinds"].get(shown, 0) + 1
 
     known = {n["name"] for n in entry["nodes"]}

@@ -123,8 +123,15 @@ function button(label, cls, onClick, ic){
 
 // ---------- kinds ----------
 function isFrrImage(img){ return /(^|\/)frr(outing)?(\/frr)?(:|$)|frrouting\//.test(img || ""); }
+// what a plain linux node really is, by its image (as nosconf.py: tool_of)
+function toolOf(k, img){
+  if (k === "gobgp" || (k === "linux" && /(^|\/)gobgp/.test(img || ""))) return "GoBGP";
+  if (k === "snort" || (k === "linux" && /(^|\/)snort3?(:|$)/.test(img || ""))) return "Snort";
+  return "";
+}
 function kindClass(k, img){
   k = k || "";
+  if (toolOf(k, img)) return "k-oth";
   return /^cisco_(xrd|xrv)/.test(k) ? "k-xr"
        : /^cisco_(c8000v|csr1000v|cat9kv|c8000|iol|vios)/.test(k) ? "k-xe"
        : /n9kv|nxos/.test(k) ? "k-nx"
@@ -134,7 +141,8 @@ function kindClass(k, img){
 }
 var KLABEL = {"k-xr":"IOS-XR","k-xe":"IOS-XE","k-nx":"NX-OS","k-frr":"FRR","k-srl":"SR Linux","k-lin":"Linux"};
 function kindLabel(k, img){
-  var c = kindClass(k, img);
+  var c = kindClass(k, img), own = toolOf(k, img) || {"sonic-vs":"SONiC", cumulus_cvx:"Cumulus", cvx:"Cumulus"}[k];
+  if (own) return own;
   return KLABEL[c] || String(k || "").replace(/^cisco_|^nokia_|^arista_|^juniper_/, "").replace(/_vrouter$/, "");
 }
 

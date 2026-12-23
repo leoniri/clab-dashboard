@@ -51,7 +51,7 @@
 
   var EXTERNAL = /^(host|mgmt-net|macvlan|bridge-ext|vxlan|vxlan-stitch|dummy)$/;
   var SWITCH_KINDS = /(^|_)(n9kv|nxos|ceos|eos|srl|srlinux|sonic|cvx|cumulus|vjunosswitch|vqfx|cat9kv|dell_|bridge$|ovs-bridge|ovs$)|^sonic|^bridge$|^ovs-bridge$/;
-  var FIREWALL_KINDS = /(fortinet|fortigate|paloalto|panos|checkpoint|asav|ftdv|vsrx|pfsense|opnsense)/;
+  var FIREWALL_KINDS = /(fortinet|fortigate|paloalto|panos|checkpoint|asav|ftdv|vsrx|pfsense|opnsense|snort|suricata)/;
   var ROUTER_IMAGES = /(frr|frrouting|gobgp|bird|openbgpd|quagga|vyos|exabgp|bgpd)/;
   var CE_NAME = /(^|[-_.])(ce|cpe)\d*([-_.]|$)|^(ce|cpe)\d/;
   var TRAFFIC_IMAGES = /(traffic-gen|trafficgen|iperf|trex|ixia|ostinato|pktgen|scapy)/;
@@ -72,6 +72,7 @@
     if (kind === "linux" || kind === "" || kind === "k8s-kind" || kind === "ext-container") {
       if (TRAFFIC_IMAGES.test(image)) return "trafficgen";
       if (ROUTER_IMAGES.test(image)) return "router";
+      if (/snort|suricata/.test(image)) return "firewall";
       if (/(^|[-_])(sw|leaf|spine|tor)\d*([-_]|$)|^sw\d|^leaf|^spine/.test(name)) return "switch";
       if (/(^|[-_])(fw|firewall)\d*([-_]|$)|^fw\d/.test(name)) return "firewall";
       return "server";

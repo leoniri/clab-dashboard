@@ -19,8 +19,11 @@ network labs from the browser.
   adjacency changes, each router's own syslog (clock-corrected), SPF runs, FIB updates,
   path changes and traffic loss on one timeline, a per-failure reaction table, and a
   **replay** that plays it back on the map.
-- **Builder** - drag-and-drop topologies for IOS-XE, IOS-XR (XRd), NX-OS, FRR, SR Linux and
-  Linux, with generated addressing, IS-IS/OSPF, SR-MPLS, BGP (full mesh / RR) and L3VPN configs.
+- **Builder** - drag-and-drop topologies for IOS-XE, IOS-XR (XRd), NX-OS, FRR, SR Linux,
+  Cumulus, SONiC, GoBGP, Snort and Linux, with generated addressing, IS-IS/OSPF, SR-MPLS, BGP
+  (full mesh / RR) and L3VPN configs. An image is recognised by its name, so a new version you
+  pull shows up in the palette by itself. GoBGP makes a route reflector or a BGP speaker without
+  a dataplane; Snort on a link is an inline IPS whose rules file is part of the lab.
 - **Catalogue** - ready-to-run service-provider scenarios (Inter-AS A/B/C, CsC, SRv6,
   Flex-Algo + ODN, 6PE/6VPE, EVPN-VPWS, RR add-path, multicast …) with built-in lab guides
   that check themselves, plus imports from zip, git and the containerlab examples.
@@ -95,8 +98,8 @@ and users, settings and labs are kept.
 
 - systemd, and a kernel that runs Docker. A VM is fine; nested virtualisation (KVM) is
   needed for VM-based router images (vrnetlab: c8000v, n9kv, XRd vRouter, …), not for
-  container NOSes (FRR, SR Linux, XRd Control Plane, cEOS, Linux).
-- RAM is what limits you: FRR/Linux nodes need tens of MB, SR Linux ~1.5 GB, c8000v ~4 GB,
+  container NOSes (FRR, SR Linux, XRd Control Plane, Cumulus, SONiC, cEOS, Linux).
+- RAM is what limits you: FRR/Linux/GoBGP nodes need tens of MB, SONiC and Cumulus up to ~0.5 GB, SR Linux ~1.5 GB, c8000v ~4 GB,
   XRd vRouter ~8 GB, XRd Control Plane ~2 GB each. The lab list estimates what a lab needs before you start it.
 - Router images are **not** included - pull the free ones from *Manage › Images*, or
   build vendor ones there from your own ISO, qcow2 or Cisco XRd `.tgz`

@@ -155,9 +155,11 @@ class VendorError(Exception):
 
 
 def platforms():
+    import builder
     out = []
     for key, p in PLATFORMS.items():
-        out.append({"id": key, "label": p["label"], "kind": p["kind"], "repo": p["repo"],
+        label = p["label"] + ("" if p["kind"] in builder.KINDS else " - no builder template")
+        out.append({"id": key, "label": label, "kind": p["kind"], "repo": p["repo"],
                     "inputs": list(p["inputs"]), "verified": p["verified"]})
     return out
 
@@ -615,9 +617,11 @@ def build(src, platform, version, tag, log, replace=False, boottest=True, avoid_
             raise VendorError("the build finished but %s does not exist" % ref)
         rc, out, _ = _run([DOCKER, "image", "inspect", "-f", "{{.Size}}", ref])
         size = int(out.strip() or 0)
-        log("ready: %s (%.1f GB, containerlab kind %s) after %d min - it is in the builder "
-            "palette and can be used in any topology"
-            % (ref, size / 1024**3, p["kind"], (time.time() - t0) // 60))
+        import builder
+        log("ready: %s (%.1f GB, containerlab kind %s) after %d min - %s"
+            % (ref, size / 1024**3, p["kind"], (time.time() - t0) // 60,
+               "it is in the builder palette and can be used in any topology" if p["kind"] in builder.KINDS else
+               "use it in a topology file you write or import: the builder has no template for this kind"))
     finally:
         # our own scratch directory: the upload, the disks and the build tree
         shutil.rmtree(work, ignore_errors=True)
