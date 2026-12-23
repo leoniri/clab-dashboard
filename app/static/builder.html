@@ -448,6 +448,11 @@ var gGhost = document.getElementById("gghost");
 var stage  = document.getElementById("stage");
 
 var images = [];
+// "New lab" opens builder.html?new=1: an empty canvas with default settings.
+// The drawing that was there is put aside (save menu > Restore previous
+// drawing), and the parameter is dropped so a reload keeps the new drawing.
+var PREV = "clab-builder-prev";
+if (new URLSearchParams(location.search).get("new")) startFresh();
 var model = load() || {nodes: [], links: []};
 var sel = null;                              // {type:"node"|"link", id}
 var seq = 1, linkSeq = 1;
@@ -597,6 +602,37 @@ function syncSeq(){
     if (!l.id || seen["#" + l.id]) l.id = "l" + (linkSeq++);
     seen["#" + l.id] = 1;
   });
+}
+
+function stash(m, ed){
+  if (!m || !(m.nodes || []).length) return;
+  try { localStorage.setItem(PREV, JSON.stringify({model: m, editing: ed || null})); } catch(e){}
+}
+function previous(){
+  try { return JSON.parse(localStorage.getItem(PREV) || "null"); } catch(e){ return null; }
+}
+function startFresh(){
+  try {
+    stash(load(), JSON.parse(sessionStorage.getItem("clab-builder-editing") || "null"));
+    localStorage.removeItem("clab-builder");
+    sessionStorage.removeItem("clab-builder-editing");
+  } catch(e){}
+  try { history.replaceState(null, "", "builder.html"); } catch(e){}
+}
+// swaps with the drawing on the canvas, so neither one is lost
+function restorePrevious(){
+  var p = previous();
+  if (!p) return;
+  save();
+  try { localStorage.removeItem(PREV); } catch(e){}
+  stash(model, editing);
+  model = p.model; sel = null;
+  applyModelToForm();
+  $("isisopts").hidden = model.igp && model.igp !== "isis";
+  $("ospfopts").hidden = model.igp !== "ospf";
+  syncServices(); save();
+  setEditing(p.editing);
+  render();
 }
 
 // ---------- palette ----------
@@ -1333,6 +1369,7 @@ $("btnsavemenu").addEventListener("click", function(){
     {label:"Preview files", icon:"file", hint:"P", onClick:doPreview},
     {sep:1},
     {label:"Open an existing lab…", icon:"upload", onClick:function(){ openLabMenu($("btnsavemenu")); }},
+    {label:"Restore previous drawing", icon:"back", disabled:!previous(), onClick:restorePrevious},
     {label:"Clear canvas", icon:"trash", danger:true, disabled:!model.nodes.length, onClick:function(){ $("btnclear").click(); }}
   ]);
 });

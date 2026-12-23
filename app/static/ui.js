@@ -531,7 +531,7 @@ function baseCmds(){
   var c = [
     {group:"Go to", label:"Labs", icon:"labs", hint:"g l", run:function(){ location.href = "/"; }},
     {group:"Go to", label:"Catalogue", icon:"catalog", hint:"g c", run:function(){ location.href = "/catalog.html"; }},
-    {group:"Go to", label:"Builder - draw a new lab", icon:"builder", hint:"g b", run:function(){ location.href = "/builder.html"; }},
+    {group:"Go to", label:"Builder", icon:"builder", hint:"g b", run:function(){ location.href = "/builder.html"; }},
     {group:"Go to", label:"Import a lab (zip / git)", icon:"upload", run:function(){ location.href = "/catalog.html#import"; }},
     {group:"Go to", label:"Manage - images", icon:"box", hint:"g m", run:function(){ location.href = "/manage.html"; }},
     {group:"Go to", label:"Manage - LAN access", icon:"lan", run:function(){ location.href = "/manage.html#lan"; }},

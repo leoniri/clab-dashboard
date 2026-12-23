@@ -324,7 +324,7 @@ $("searchicon").appendChild(UI.icon("search"));
 
 function newLabMenu(anchor){
   UI.menu(anchor, [
-    {label:"Draw it in the builder", icon:"builder", href:"/builder.html"},
+    {label:"Draw it in the builder", icon:"builder", href:"/builder.html?new=1"},
     {label:"From a template", icon:"grid", href:"/catalog.html", hint:"catalogue"},
     {label:"Import a zip or git repo", icon:"upload", href:"/catalog.html#import"}
   ]);
@@ -335,7 +335,7 @@ newBtn.addEventListener("click", function(){ newLabMenu(newBtn); });
 $("headtools").appendChild(newBtn);
 
 UI.commands([
-  {label:"New lab - draw it in the builder", icon:"builder", run:function(){ location.href = "/builder.html"; }},
+  {label:"New lab - draw it in the builder", icon:"builder", run:function(){ location.href = "/builder.html?new=1"; }},
   {label:"New lab - from a template", icon:"grid", run:function(){ location.href = "/catalog.html"; }},
   {label:"Show running labs", icon:"play", run:function(){ setFilter("running"); }},
   {label:"Show all labs", icon:"labs", run:function(){ setFilter("all"); }},
@@ -610,7 +610,7 @@ function renderLabs(s){
     var first = el("div");
     first.appendChild(el("div","empty plain","No topologies found yet. Start one:"));
     var g = el("div","first");
-    [["builder","Draw it","drag routers onto a canvas, wire them up, get configs generated","/builder.html"],
+    [["builder","Draw it","drag routers onto a canvas, wire them up, get configs generated","/builder.html?new=1"],
      ["catalog","Pick a template","SR-MPLS, SRv6, EVPN and more, ready to deploy","/catalog.html"],
      ["upload","Import","a zip export or any git repo with a .clab.yml","/catalog.html#import"]].forEach(function(c){
       var a = el("a"); a.href = c[3]; a.appendChild(UI.icon(c[0])); a.appendChild(el("b",null,c[1])); a.appendChild(el("span",null,c[2]));
