@@ -572,11 +572,31 @@ function applyModelToForm(){
   if (sv.bgp) $("f_bgp").value = sv.bgp;
   if (sv.core_asn) $("f_asn").value = sv.core_asn;
   $("f_vpn").checked = !!sv.l3vpn;
+  syncSeq();
+}
+// Carry the id counters on from the ids already in use - never from the node
+// names, which the user can change. Two nodes sharing an id make every link
+// drawn from the second one attach to the first, so drawings stored with that
+// fault are repaired here: the later node (or link) gets a fresh id.
+function syncSeq(){
+  function top(list, re){
+    return (list || []).reduce(function(hi, x){
+      var m = re.exec(x.id);
+      return m ? Math.max(hi, parseInt(m[1], 10)) : hi;
+    }, 0) + 1;
+  }
+  seq = top(model.nodes, /^n(\d+)$/);
+  linkSeq = top(model.links, /^l(\d+)$/);
+  var seen = {};
   (model.nodes || []).forEach(function(n){
-    var m = /^[a-z]+(\d+)$/.exec(n.name);
-    if (m) seq = Math.max(seq, parseInt(m[1], 10) + 1);
+    if (!n.id || seen["#" + n.id]) n.id = "n" + (seq++);
+    seen["#" + n.id] = 1;
   });
-  linkSeq = (model.links || []).length + 1;
+  seen = {};
+  (model.links || []).forEach(function(l){
+    if (!l.id || seen["#" + l.id]) l.id = "l" + (linkSeq++);
+    seen["#" + l.id] = 1;
+  });
 }
 
 // ---------- palette ----------
