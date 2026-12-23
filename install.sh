@@ -24,7 +24,7 @@ LISTEN=
 PREFIX=/opt/clab-dashboard
 DATA=/var/lib/clab-dashboard
 TTYD_VERSION=1.7.7
-CLAB_TESTED=0.79.0          # newest containerlab this release was tested against
+CLAB_TESTED=0.82.0          # newest containerlab this release was tested against
 CLAB_VERSION=               # empty = latest
 DO_CLAB=1
 AUTH_MODE=keep              # keep | on | off
