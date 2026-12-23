@@ -283,10 +283,22 @@ function pollShell(){
   }).catch(function(){ setTimeout(pollShell, 15000); });
 }
 
+// ---------- shell: footer ----------
+// Scrolling pages only; the full-screen views (builder, map, capture) have no room for one.
+function credit(){
+  var page = document.querySelector("main.page");
+  if (!page || document.querySelector(".credit")) return;
+  var f = el("footer", "credit");
+  f.innerHTML = 'Created &amp; maintained by <a href="https://github.com/leoniri" target="_blank" rel="noopener">Leonir Hoxha</a>';
+  page.insertAdjacentElement("afterend", f);
+  document.body.classList.add("has-credit");
+}
+
 // ---------- shell: app bar ----------
 function appbar(host, o){
   o = o || {};
   buildRail(o.active || (o.crumbs ? "labs" : null));
+  credit();
   host.classList.add("appbar");
   if (o.narrow) host.classList.add("narrow");
   host.textContent = "";
