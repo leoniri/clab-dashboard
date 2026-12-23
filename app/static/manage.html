@@ -198,13 +198,15 @@ details.plats summary:hover{color:var(--ink)}
       <div class="card" id="vcard" data-add="vendor">
         <h3>Build a router image from a vendor file</h3>
         <p class="lead">Upload the router image the way the vendor ships it — an installer
-        <b>.iso</b> or a <b>.qcow2</b> disk — and the host turns it into a containerlab image:
-        the ISO is installed onto a disk in a VM, then vrnetlab wraps the disk in a container.
+        <b>.iso</b>, a <b>.qcow2</b> disk or the Cisco XRd <b>.tgz</b> — and the host turns it into a
+        containerlab image. An ISO is installed onto a disk in a VM, then vrnetlab wraps the disk in a
+        container. An XRd package is unpacked and its Cisco signature checked; XRd Control Plane is then
+        loaded as it is, XRd vRouter is wrapped by vrnetlab.
         Takes about 5–10 minutes; progress shows below.</p>
         <div class="steps">
           <div class="stp on" id="vs1"><div class="num">1</div><div>
             <div class="sh">Choose the vendor file</div>
-            <div class="formrow"><input type="file" id="v_file" accept=".iso,.qcow2" aria-label="vendor image file"></div>
+            <div class="formrow"><input type="file" id="v_file" accept=".iso,.qcow2,.tgz,.tar,.gz" aria-label="vendor image file"></div>
             <div id="v_detect" class="msg"></div>
           </div></div>
           <div class="stp off" id="vs2"><div class="num">2</div><div>
@@ -368,7 +370,7 @@ $("auditicon").appendChild(UI.icon("search"));
 // ---------- add-image panel ----------
 var ADD=[["pull","Pull from a registry","download","Docker Hub, ghcr.io, quay.io"],
          ["archive","Upload a docker archive","upload","a docker save .tar from another host"],
-         ["vendor","Build from a vendor ISO / qcow2","gear","IOS-XE, NX-OS … via vrnetlab"],
+         ["vendor","Build from a vendor file","gear","ISO, qcow2 or XRd .tgz"],
          ["ready","Ready-to-run images","grid","curated public clab images"]];
 var addCur="pull";
 function openAdd(which){
@@ -613,10 +615,13 @@ function vSteps(){
   $("vs3").className="stp "+((opts && !$("v_go").disabled) || going ? "on" : "off");
   return has;
 }
+function vExt(n){ n=n.toLowerCase(); return /\.tar\.gz$/.test(n) ? "tgz" : n.split(".").pop(); }
+// these are identified from their contents, so the name does not have to say what they are
+function vReadable(n){ return /^(iso|tgz|tar)$/.test(vExt(n)); }
 function vPlatform(){ return (vcheck && vcheck.platform) || (!$("v_platwrap").hidden && $("v_plat").value) || null; }
 function vRef(){
   var pid=vPlatform();
-  if(!vcheck || !pid){ $("v_go").disabled = !(vcheck && /\.iso$/i.test(($("v_file").files[0]||{}).name||"")); vSteps(); return; }
+  if(!vcheck || !pid){ $("v_go").disabled = !(vcheck && vReadable(($("v_file").files[0]||{}).name||"")); vSteps(); return; }
   var p=vcheck.platforms.filter(function(x){ return x.id===pid; })[0];
   var ref=p.repo+":"+($("v_tag").value.trim()||vcheck.version||"");
   $("v_ref").textContent="→ "+ref+(installed[ref]?"  (exists)":"");
@@ -625,19 +630,19 @@ function vRef(){
   vSteps();
 }
 $("v_file").addEventListener("change",function(){
-  var f=$("v_file").files[0]; vcheck=null; $("v_opts").hidden=true; $("v_msg").textContent="";
+  var f=$("v_file").files[0]; vcheck=null; $("v_opts").hidden=true; $("v_msg").textContent=""; $("v_ref").textContent="";
   vSteps();
   if(!f) return;
   getJ("api/images/vendor-check?name="+encodeURIComponent(f.name)).then(function(d){
     vcheck=d;
     $("v_platwrap").hidden=true;
     if(!d.platform){
-      var ext=f.name.split(".").pop().toLowerCase();
+      var ext=vExt(f.name);
       $("v_opts").hidden=false; $("v_tag").value="";
-      if(ext==="iso"){
+      if(vReadable(f.name)){
         $("v_detect").className="msg";
-        $("v_detect").textContent="An ISO is identified from its contents after the upload.";
-        $("v_tag").placeholder="version (read from the ISO)";
+        $("v_detect").textContent="The router and version are read from the file after the upload.";
+        $("v_tag").placeholder="version (read from the file)";
       } else {
         $("v_detect").className="msg";
         $("v_detect").textContent="The file name does not say which router this is — pick the platform "
@@ -653,7 +658,7 @@ $("v_file").addEventListener("change",function(){
     $("v_detect").className = "msg" + (d.accepts ? " ok" : " err");
     $("v_detect").textContent = d.accepts
       ? "Looks like "+d.label+(d.version?" "+d.version:"")+" ("+(f.size/1048576).toFixed(0)+" MB)."
-      : d.label+" is not supported as a ."+f.name.split(".").pop()+" file.";
+      : d.label+" is not supported as a ."+vExt(f.name)+" file.";
     if(!d.accepts){ vSteps(); return; }
     $("v_opts").hidden=false; $("v_tag").value=d.version||""; vRef();
   }).catch(function(e){ $("v_detect").className="msg err"; $("v_detect").textContent=e.message; });
@@ -856,7 +861,7 @@ function addFlow(w){ return function(){ show("images"); openAdd(w); }; }
 UI.commands([
   {label:"Add image - pull from a registry", icon:"download", run:addFlow("pull")},
   {label:"Add image - upload a docker archive", icon:"upload", run:addFlow("archive")},
-  {label:"Add image - build from a vendor ISO / qcow2", icon:"gear", run:addFlow("vendor")},
+  {label:"Add image - build from a vendor file (ISO, qcow2, XRd .tgz)", icon:"gear", run:addFlow("vendor")},
   {label:"Add image - ready-to-run catalogue", icon:"grid", run:addFlow("ready")},
   {label:"Remove dangling images", icon:"trash", run:function(){ show("images"); $("prune_btn").click(); }},
   {label:"Refresh this tab", icon:"redo", run:refresh}

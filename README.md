@@ -28,8 +28,8 @@ network labs from the browser.
   configs, config snapshots with diff and restore, and **Save config**: one click writes
   every router's running config (and the map layout) back into the lab, so the next start
   boots from it.
-- **Manage** - container images (pull, search, upload, build vrnetlab router images from a
-  vendor ISO/qcow2 with a boot test), Docker networks, trash, and **LAN access**: give lab
+- **Manage** - container images (pull, search, upload, build router images from a vendor
+  ISO, qcow2 or Cisco XRd `.tgz` with a boot test), Docker networks, trash, and **LAN access**: give lab
   nodes addresses on your LAN, including an SSH gateway into nodes that have no SSH server.
 
 > clab-dashboard is a community project and is not affiliated with the containerlab project or Nokia.
@@ -94,12 +94,13 @@ and users, settings and labs are kept.
 ### Requirements
 
 - systemd, and a kernel that runs Docker. A VM is fine; nested virtualisation (KVM) is
-  needed for VM-based router images (vrnetlab: c8000v, n9kv, …), not for container NOSes
-  (FRR, SR Linux, XRd, cEOS, Linux).
+  needed for VM-based router images (vrnetlab: c8000v, n9kv, XRd vRouter, …), not for
+  container NOSes (FRR, SR Linux, XRd Control Plane, cEOS, Linux).
 - RAM is what limits you: FRR/Linux nodes need tens of MB, SR Linux ~1.5 GB, c8000v ~4 GB,
-  XRd ~8 GB each. The lab list estimates what a lab needs before you start it.
+  XRd vRouter ~8 GB, XRd Control Plane ~2 GB each. The lab list estimates what a lab needs before you start it.
 - Router images are **not** included - pull the free ones from *Manage › Images*, or
-  build vendor ones there from your own ISO/qcow2.
+  build vendor ones there from your own ISO, qcow2 or Cisco XRd `.tgz`
+  (upload the `.tgz` as downloaded).
 
 ## Admin commands
 

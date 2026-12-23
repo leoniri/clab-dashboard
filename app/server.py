@@ -111,6 +111,7 @@ KIND_RAM_MB = {
     "cisco_n9kv": 10240,
     "cisco_xrd_vrouter": 8192,
     "cisco_xrd_control_plane": 2048,
+    "cisco_xrd": 2048,
     "cisco_xrv9k": 16384,
     "cisco_xrv": 4096,
     "cisco_csr": 4096,
@@ -1259,7 +1260,8 @@ class Handler(BaseHTTPRequestHandler):
             tests = vendorimg.load_tests()
             for im in body["images"]:
                 im["boot_test"] = tests.get(im.get("ref"))
-                im["boot_testable"] = (im.get("kind") in vendorimg.BOOT)
+                im["boot_testable"] = (vendorimg.boot_kind(im.get("ref"), im.get("kind"))
+                                       in vendorimg.BOOT)
             body["disk"] = images.disk_usage()
             self._json(body)
         elif u.path == "/api/images/vendor-check":
@@ -1518,6 +1520,11 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             self._json({"error": str(exc)}, 400)
             return
+        if vendorimg.is_wrapper(dest):
+            os.remove(dest)                       # our own temp file
+            self._json({"error": "this is a Cisco package with the image inside it, not a docker "
+                                 "archive - use 'Build from a vendor file' for it"}, 400)
+            return
         audit("UPLOAD image archive %s (%d bytes) from=%s" % (name, size, self._who()))
 
         def cleanup(log):
@@ -1591,7 +1598,7 @@ class Handler(BaseHTTPRequestHandler):
         return None
 
     def _vendor_upload(self, u):
-        """A vendor ISO / qcow2: store it, identify it, build a vrnetlab image as a job."""
+        """A vendor ISO / qcow2 / XRd .tgz: store it, identify it, build an image as a job."""
         from urllib.parse import parse_qs
         qs = parse_qs(u.query)
         name = (qs.get("name") or [""])[0]
@@ -1600,7 +1607,7 @@ class Handler(BaseHTTPRequestHandler):
         chosen = (qs.get("platform") or [""])[0] or None
         boottest = (qs.get("boottest") or ["1"])[0] != "0"
         if not vendorimg.NAME_RE.match(name):
-            self._json({"error": "the file must be a .iso or .qcow2"}, 400)
+            self._json({"error": "the file must be a .iso, .qcow2 or XRd .tgz"}, 400)
             return
         try:
             size = int(self.headers.get("Content-Length") or 0)
@@ -1612,9 +1619,7 @@ class Handler(BaseHTTPRequestHandler):
         os.makedirs(vendorimg.BUILD_DIR, exist_ok=True)
         st = os.statvfs(vendorimg.BUILD_DIR)
         free = st.f_bavail * st.f_frsize
-        # upload + a 16 GB sparse install disk that fills to a few GB + the
-        # compacted copy + the docker image layers, and headroom for labs
-        need = size * 3 + 12 * 1024**3
+        need = vendorimg.space_needed(name, size)
         if need > free:
             self._json({"error": "not enough disk: this needs about %.0f GB free, %.0f GB is"
                         % (need / 1024**3, free / 1024**3)}, 507)
@@ -1634,7 +1639,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": str(exc)}, 400)
             return
         p = vendorimg.PLATFORMS[platform]
-        if name.rsplit(".", 1)[-1].lower() not in p["inputs"]:
+        if vendorimg.file_type(name) not in p["inputs"]:
             shutil.rmtree(work, ignore_errors=True)
             self._json({"error": "%s is only supported as %s" % (p["label"], " or ".join(p["inputs"]))}, 400)
             return
@@ -1884,7 +1889,7 @@ def _images_post(handler, p):
     elif op == "boottest":
         ref = images.check_ref(p.get("ref"))
         hint = {i["image"]: i for i in builder.list_images()}.get(ref) or {}
-        kind = hint.get("kind")
+        kind = vendorimg.boot_kind(ref, hint.get("kind"))
         if kind not in vendorimg.BOOT:
             return 400, {"error": "no boot test for %s (kind %s)" % (ref, kind or "unknown")}
         steps = [("boot test " + ref, lambda log: vendorimg.boot_test(ref, kind, log, _lab_subnets()))]

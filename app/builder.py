@@ -96,6 +96,9 @@ IMAGE_HINTS = [
     (r"^ios-xr/xrd-vrouter",       None,
      "raw Cisco image - XRd refuses containerlab's linux interface names; "
      "use the vrnetlab/cisco_xrd-vrouter build instead"),
+    (r"^ios-xr/xrd-control-plane", None,
+     "XRd Control Plane - works in a topology file as kind cisco_xrd; "
+     "no builder template yet"),
     (r"frrouting/frr",             "frr",
      "FRR: addressing, IS-IS/OSPF, SR-MPLS, BGP and L3VPN templates"),
     (r"nokia/srlinux",             "nokia_srlinux",

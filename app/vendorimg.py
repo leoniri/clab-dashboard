@@ -18,16 +18,30 @@ the VM with QEMU. This module turns an uploaded vendor file into such an image:
       (never in the user's checkout), with an explicit tag so an existing
       image is only replaced when asked to
 
+Cisco IOS XRd is the exception: it is a container image, shipped as a .tgz that
+wraps the real `docker save` archive together with Cisco's signature:
+
+  XRd .tgz (as downloaded, or the .dockerv1.tgz from inside it)
+      check Cisco's signature, then
+      control plane: docker load - containerlab runs it as it is (kind cisco_xrd)
+      vRouter: its data ports are PCI-only, so vrnetlab puts the container in a
+      small VM (kind cisco_xrd_vrouter)
+
 Platform and version come from the file itself where possible (the IOS-XE ISO
 carries <platform>-mono-universalk9.<version>.SPA.pkg), else from the name.
 """
 
+import hashlib
+import io
+import json
 import os
 import re
 import shutil
 import signal
 import subprocess
+import tarfile
 import time
+import urllib.request
 import sysbin
 
 DOCKER = sysbin.find("docker")
@@ -36,6 +50,7 @@ QEMU_IMG = sysbin.find("qemu-img")
 ISOINFO = sysbin.find("isoinfo")
 RSYNC = sysbin.find("rsync")
 MAKE = sysbin.find("make")
+OPENSSL = sysbin.find("openssl")
 
 BUILD_DIR = "/var/lib/clab-dashboard/builds"
 # The vrnetlab tree used to package VM images: CLABD_VRNETLAB, else a checkout
@@ -57,7 +72,7 @@ def vrnetlab_src(log=None):
     return dest
 INSTALL_TIMEOUT = 40 * 60
 TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
-NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,160}\.(iso|qcow2)$", re.I)
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,160}\.(iso|qcow2|tgz|tar\.gz|tar)$", re.I)
 VER = r"(\d+\.\d+\.\d+[a-z]?)"
 # a version in a file name: not glued to a word before it (universalk9.17.12.05b
 # must give 17.12.05b, not 9.17.12)
@@ -99,7 +114,40 @@ PLATFORMS = {
         "iso": None, "name": re.compile(r"xrv9k.*?(?<![0-9A-Za-z])(\d+\.\d+\.\d+)(?![0-9])", re.I),
         "qcow2": "xrv9k-fullk9-x-{v}.qcow2", "make": [], "inputs": ("qcow2",), "verified": None,
     },
+    "xrd-vrouter": {
+        "label": "Cisco IOS XRd vRouter (IOS-XR)", "kind": "cisco_xrd_vrouter",
+        "dir": "cisco/xrd-vrouter", "repo": "vrnetlab/cisco_xrd-vrouter",
+        "iso": None, "name": re.compile(r"xrd-vrouter.*?%s" % NVER, re.I),
+        "container": "xrd-vrouter", "inputs": ("tgz", "tar"), "verified": "tgz",
+    },
+    "xrd-control-plane": {
+        "label": "Cisco IOS XRd Control Plane (IOS-XR)", "kind": "cisco_xrd",
+        "dir": None, "repo": "ios-xr/xrd-control-plane",
+        "iso": None, "name": re.compile(r"xrd-control-plane.*?%s" % NVER, re.I),
+        "container": "xrd-control-plane", "inputs": ("tgz", "tar"), "verified": "tgz",
+    },
 }
+
+
+def file_type(name):
+    """The upload type of a file name; .tar.gz and .tgz are the same thing."""
+    name = name.lower()
+    return "tgz" if name.endswith(".tar.gz") else name.rsplit(".", 1)[-1]
+
+
+def is_container(name):
+    return file_type(name) in ("tgz", "tar")
+
+
+def space_needed(name, size):
+    """Free disk (bytes) a build of this upload needs at its peak."""
+    if not is_container(name):
+        # upload + a 16 GB sparse install disk that fills to a few GB + the
+        # compacted copy + the docker image layers, and headroom for labs
+        return size * 3 + 12 * 1024**3
+    if guess(name)[0] == "xrd-control-plane":
+        return size * 10 + 4 * 1024**3        # unpacked archive + the loaded image
+    return size * 10 + 20 * 1024**3           # + the VM disk, twice, and its image layer
 
 
 class VendorError(Exception):
@@ -124,7 +172,7 @@ def _run(cmd, timeout=120):
 
 def guess(name):
     """(platform, version) from a file name alone - a hint before uploading."""
-    ext = name.rsplit(".", 1)[-1].lower()
+    ext = file_type(name)
     for key, p in PLATFORMS.items():
         for rx, fmt in p.get("names", []):
             m = rx.match(name)
@@ -144,7 +192,7 @@ def detect(path, platform=None, version=None):
     """(platform, version, how) from the file's content, falling back to its name,
     then to what the user picked (qcow2 only - an ISO is always read)."""
     name = os.path.basename(path)
-    ext = name.rsplit(".", 1)[-1].lower()
+    ext = file_type(name)
     if ext == "iso":
         rc, out, err = _run([ISOINFO, "-R", "-f", "-i", path], timeout=120)
         if rc != 0:
@@ -170,7 +218,9 @@ def detect(path, platform=None, version=None):
             return platform, version, "as chosen in the upload form"
         raise VendorError("cannot tell the platform from the file name %s - pick the platform "
                           "and a tag in the form" % name)
-    raise VendorError("only .iso and .qcow2 files are supported")
+    if ext in ("tgz", "tar"):
+        return detect_container(path, platform, version)
+    raise VendorError("only .iso, .qcow2 and XRd .tgz files are supported")
 
 
 def image_exists(ref):
@@ -181,13 +231,13 @@ def image_exists(ref):
 def check(name, tag):
     """Pre-upload check the UI calls first: platform guess and tag conflicts."""
     if not NAME_RE.match(name or ""):
-        raise VendorError("the file must be a .iso or .qcow2 with a plain file name")
+        raise VendorError("the file must be a .iso, .qcow2 or XRd .tgz with a plain file name")
     key, ver = guess(name)
     res = {"platform": key, "version": ver, "platforms": platforms()}
     if key:
         p = PLATFORMS[key]
         res["label"] = p["label"]
-        res["accepts"] = name.rsplit(".", 1)[-1].lower() in p["inputs"]
+        res["accepts"] = file_type(name) in p["inputs"]
         t = tag or ver
         if t:
             ref = "%s:%s" % (p["repo"], t)
@@ -270,6 +320,281 @@ def install_iso(iso, disk, log):
                 p.wait()
 
 
+def _build_tree(p, work, log):
+    """A private copy of the vrnetlab tree; returns the platform's directory in it."""
+    tree = os.path.join(work, "vrnetlab")
+    _stream([RSYNC, "-a", "--exclude", "*.qcow2", "--exclude", "*.iso", "--exclude", "*.tgz",
+             "--exclude", "*.tar", "--exclude", "*.vmdk", "--exclude", "cidfile", "--exclude", ".venv",
+             vrnetlab_src(log).rstrip("/") + "/", tree + "/"], log)
+    pdir = os.path.join(tree, p["dir"])
+    if not os.path.isdir(pdir):
+        raise VendorError("vrnetlab has no %s directory" % p["dir"])
+    return pdir
+
+
+def _build_vm(src, p, version, tag, ref, work, log):
+    """ISO / qcow2 -> vrnetlab image."""
+    ext = file_type(src)
+    qcow = os.path.join(work, p["qcow2"].format(v=version))
+    if ext == "iso":
+        log("step 1/3: installing %s from the ISO onto a new disk" % p["label"])
+        raw = os.path.join(work, "install-disk.qcow2")
+        install_iso(src, raw, log)
+        log("  compacting the disk")
+        _stream([QEMU_IMG, "convert", "-O", "qcow2", raw, qcow], log)
+        os.remove(raw)
+        os.remove(src)              # the uploaded ISO is no longer needed
+        log("  disk ready: %s (%.1f GB)" % (os.path.basename(qcow), os.path.getsize(qcow) / 1024**3))
+    else:
+        log("step 1/3: qcow2 disk image - no install needed")
+        if os.path.basename(src) != os.path.basename(qcow):
+            os.rename(src, qcow)
+
+    log("step 2/3: preparing a private vrnetlab build tree")
+    pdir = _build_tree(p, work, log)
+    shutil.move(qcow, os.path.join(pdir, os.path.basename(qcow)))
+
+    log("step 3/3: building %s with vrnetlab (this boots the router once more to "
+        "prepare it - a few minutes)" % ref)
+    cmd = [MAKE, "-C", pdir, "IMAGE=%s" % os.path.basename(qcow), "VERSION=%s" % tag] \
+        + p["make"] + ["docker-build"]
+    log("$ " + " ".join(cmd))
+    _stream(cmd, log, timeout=3600)
+
+
+# --------------------------------------------------------------------------
+# IOS XRd: a container image, not a disk
+# --------------------------------------------------------------------------
+# Archives are only ever streamed: members are picked by name and written to
+# file names chosen here, so nothing in an upload can decide where it lands,
+# and the verify script Cisco puts in the package is never run (we are root).
+
+INNER_RE = re.compile(r"(^|/)[A-Za-z0-9_.+-]+\.dockerv1\.tgz$")
+IMAGE_REF_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,200}:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
+XRD_VER_RE = re.compile(r"^\d+\.\d+\.\d+[A-Za-z0-9.]*")
+# Cisco's CA certificates for XRd, pinned to the hashes in Cisco's own verify script
+CISCO_CA_URL = "http://www.cisco.com/security/pki/certs/"
+CISCO_CA = {
+    "crrca.cer": "1997ba40d0d6fafb672c67d5200d0c0846b540d1e431634c2a8923508b2974c0",
+    "xrcrrsca.cer": "c86f7c94650ba37ac0f0a31fe132f375447d90a5319f455298b5620142a1da3e",
+}
+CA_DIR = os.path.join(sysbin.DATA_DIR, "cisco-ca")
+
+
+def is_wrapper(path):
+    """True for a Cisco download that has the docker archive inside it."""
+    try:
+        with tarfile.open(path, "r|*") as tf:
+            for n, m in enumerate(tf):
+                if INNER_RE.search(m.name):
+                    return True
+                if n > 20 or m.size > 50 * 1024**2:
+                    return False
+    except (tarfile.TarError, OSError, EOFError):
+        pass
+    return False
+
+
+def _manifest(tf):
+    """The first manifest.json entry of a `docker save` archive opened as a stream."""
+    for m in tf:
+        if m.name == "manifest.json" and m.isreg() and m.size < 1024**2:
+            data = json.loads(tf.extractfile(m).read().decode("utf-8"))
+            if isinstance(data, list) and data and isinstance(data[0], dict):
+                return data[0]
+            break
+    return None
+
+
+def image_ref(path):
+    """(image reference recorded in the archive, inside a Cisco package?)"""
+    try:
+        man, wrapped = None, False
+        with tarfile.open(path, "r|*") as tf:
+            for m in tf:
+                if INNER_RE.search(m.name) and m.isreg():
+                    wrapped = True
+                    with tarfile.open(fileobj=tf.extractfile(m), mode="r|*") as inner:
+                        man = _manifest(inner)
+                    break
+                if m.size > 50 * 1024**2:
+                    break
+        if not wrapped:
+            with tarfile.open(path, "r|*") as tf:
+                man = _manifest(tf)
+    except (tarfile.TarError, OSError, EOFError, ValueError) as exc:
+        raise VendorError("not a readable .tgz / .tar archive: %s" % exc)
+    if not man:
+        raise VendorError("no docker image in this archive - upload the XRd .tgz the way "
+                          "Cisco ships it")
+    ref = (man.get("RepoTags") or [""])[0]
+    return (ref if IMAGE_REF_RE.match(ref) else ""), wrapped
+
+
+def detect_container(path, platform=None, version=None):
+    ref, _ = image_ref(path)
+    repo, _, itag = ref.rpartition(":")
+    for key, p in PLATFORMS.items():
+        if p.get("container") and repo.rsplit("/", 1)[-1] == p["container"]:
+            m = XRD_VER_RE.match(itag)
+            ver = m.group(0) if m else (guess(os.path.basename(path))[1] or version)
+            if not ver:
+                raise VendorError("cannot tell the version of this %s - give the image a tag"
+                                  % p["label"])
+            return key, ver, "from the image inside the archive"
+    raise VendorError("this archive holds %s, not Cisco XRd. Load ready-made images with "
+                      "'Load an image archive' instead" % (ref or "an image without a name"))
+
+
+def _unpack(src, work, log):
+    """Take the docker archive (+ signature, certificate) out of a Cisco package."""
+    got = {}
+    want = [("image", INNER_RE, None), ("sig", re.compile(r"\.dockerv1\.tgz\.signature$"), 1024**2),
+            ("crt", re.compile(r"\.crt$"), 1024**2)]
+    with tarfile.open(src, "r|*") as tf:
+        for m in tf:
+            for key, rx, limit in want:
+                if key not in got and m.isreg() and rx.search(m.name) and (not limit or m.size <= limit):
+                    got[key] = os.path.join(work, "xrd-package." + key)
+                    with open(got[key], "wb") as fh:
+                        shutil.copyfileobj(tf.extractfile(m), fh, 4 * 1024**2)
+                    log("  unpacked %s (%.1f MB)" % (os.path.basename(m.name), m.size / 1024**2))
+                    break
+    return got
+
+
+def _ca_certs(work):
+    """Cisco's root and sub CA as PEM files; None when they cannot be fetched."""
+    os.makedirs(CA_DIR, exist_ok=True)
+    out = []
+    for name, sha in CISCO_CA.items():
+        path = os.path.join(CA_DIR, name)
+        try:
+            with open(path, "rb") as fh:
+                data = fh.read()
+        except OSError:
+            data = b""
+        if hashlib.sha256(data).hexdigest() != sha:
+            try:
+                with urllib.request.urlopen(CISCO_CA_URL + name, timeout=20) as r:
+                    data = r.read(1024**2)
+            except (OSError, ValueError):
+                return None
+            if hashlib.sha256(data).hexdigest() != sha:
+                return None
+            with open(path, "wb") as fh:
+                fh.write(data)
+        pem = os.path.join(work, name + ".pem")
+        form = "PEM" if b"-----BEGIN" in data else "DER"
+        rc, _, _ = _run([OPENSSL, "x509", "-inform", form, "-in", path, "-out", pem])
+        if rc != 0:
+            return None
+        out.append(pem)
+    return out
+
+
+def verify_signature(got, work, log):
+    """Cisco's documented check: certificate chain, then the image's signature.
+    A bad signature stops the build; one that cannot be checked is only reported."""
+    if not (got.get("sig") and got.get("crt")):
+        log("  WARNING: no Cisco signature in this file - its origin was not checked")
+        return False
+    ca = _ca_certs(work)
+    if not ca:
+        log("  WARNING: could not fetch Cisco's CA certificates from www.cisco.com - "
+            "signature not checked")
+        return False
+    root, sub = ca
+    for cmd, what in (
+            ([OPENSSL, "verify", "-CAfile", root, sub], "Cisco's CA chain"),
+            ([OPENSSL, "verify", "-CAfile", root, "-untrusted", sub, got["crt"]],
+             "the certificate in the package"),
+            ([OPENSSL, "smime", "-verify", "-binary", "-in", got["sig"], "-inform", "DER",
+              "-content", got["image"], "-noverify", "-nointern", "-certfile", got["crt"],
+              "-out", "/dev/null"], "the image signature")):
+        rc, out, err = _run(cmd, timeout=300)
+        if rc != 0:
+            raise VendorError("%s is not valid - the download is damaged or was changed (%s)"
+                              % (what, ((err or out).strip().splitlines() or ["openssl failed"])[-1][:160]))
+    log("  signature OK: signed by Cisco")
+    return True
+
+
+def repack(src, dst, ref):
+    """Rewrite a docker archive as a plain .tar that names its image `ref`.
+    vrnetlab reads the name with a pattern that only fits docker's own compact
+    manifest.json; Cisco's has spaces in it."""
+    found = False
+    with tarfile.open(src, "r|*") as tin, tarfile.open(dst, "w|", format=tarfile.PAX_FORMAT) as tout:
+        for m in tin:
+            if m.name == "repositories":
+                continue                      # the pre-manifest index, with the old name
+            if m.name == "manifest.json" and m.isreg():
+                man = json.loads(tin.extractfile(m).read().decode("utf-8"))[:1]
+                man[0]["RepoTags"] = [ref]
+                data = json.dumps(man, separators=(",", ":")).encode("utf-8")
+                m.size = len(data)
+                tout.addfile(m, io.BytesIO(data))
+                found = True
+            else:
+                tout.addfile(m, tin.extractfile(m) if m.isreg() else None)
+    if not found:
+        raise VendorError("no manifest.json in the image archive")
+
+
+def _build_xrd(src, p, version, tag, ref, work, log):
+    vrouter = p["dir"] is not None
+    log("step 1/3: unpacking and checking the Cisco package")
+    if is_wrapper(src):
+        got = _unpack(src, work, log)
+        os.remove(src)                        # only the image inside is needed now
+    else:
+        got = {"image": src}
+    verify_signature(got, work, log)
+    if not vrouter:
+        log("step 2/3: preparing the image as %s" % ref)
+        tar = os.path.join(work, "image.tar")
+        repack(got["image"], tar, ref)
+        log("step 3/3: loading it into docker (the control plane needs no VM around it)")
+        _stream([DOCKER, "load", "-i", tar], log, timeout=1200)
+        return
+
+    if not os.path.exists("/dev/kvm"):
+        raise VendorError("XRd vRouter runs inside a small VM, and this host has no /dev/kvm - "
+                          "enable (nested) virtualisation, or use XRd Control Plane instead")
+    free = _mem_available_mb()
+    if free and free < 5120:
+        raise VendorError("not enough free memory: the build runs a 4 GB VM, %.1f GB is free"
+                          % (free / 1024))
+    log("step 2/3: preparing the image and a private vrnetlab build tree")
+    pdir = _build_tree(p, work, log)
+    tar = "xrd-vrouter-%s.tar" % version
+    repack(got["image"], os.path.join(pdir, tar), "ios-xr/xrd-vrouter:%s" % version)
+    os.remove(got["image"])
+
+    # vrnetlab tags the image before the VM is baked into it, so a build that
+    # fails half way would leave a broken image under the real name
+    tmp_tag = "clabd-build-" + os.path.basename(work)
+    tmp_ref = "%s:%s" % (p["repo"], tmp_tag)
+    log("step 3/3: building %s with vrnetlab (prepares an Ubuntu VM with XRd inside; it "
+        "downloads Ubuntu and Docker - several minutes, mostly silent)" % ref)
+    cmd = [MAKE, "-C", pdir, "IMAGE=%s" % tar, "VERSION=%s" % tmp_tag, "docker-build"]
+    log("$ " + " ".join(cmd))
+    try:
+        _stream(cmd, log, timeout=3600)
+        rc, _, err = _run([DOCKER, "tag", tmp_ref, ref])
+        if rc != 0:
+            raise VendorError("docker tag: %s" % err.strip()[:200])
+    finally:
+        try:                                  # left behind only when the build failed
+            with open(os.path.join(pdir, "cidfile")) as fh:
+                _run([DOCKER, "rm", "-f", fh.read().strip()])
+        except OSError:
+            pass
+        if image_exists(tmp_ref):
+            _run([DOCKER, "image", "rm", tmp_ref])
+
+
 def build(src, platform, version, tag, log, replace=False, boottest=True, avoid_subnets=()):
     """The whole pipeline for an uploaded file. Cleans up after itself."""
     p = PLATFORMS[platform]
@@ -282,45 +607,19 @@ def build(src, platform, version, tag, log, replace=False, boottest=True, avoid_
     work = os.path.dirname(src)
     t0 = time.time()
     try:
-        ext = src.rsplit(".", 1)[-1].lower()
-        qcow = os.path.join(work, p["qcow2"].format(v=version))
-        if ext == "iso":
-            log("step 1/3: installing %s from the ISO onto a new disk" % p["label"])
-            raw = os.path.join(work, "install-disk.qcow2")
-            install_iso(src, raw, log)
-            log("  compacting the disk")
-            _stream([QEMU_IMG, "convert", "-O", "qcow2", raw, qcow], log)
-            os.remove(raw)
-            os.remove(src)              # the uploaded ISO is no longer needed
-            log("  disk ready: %s (%.1f GB)" % (os.path.basename(qcow), os.path.getsize(qcow) / 1024**3))
+        if p.get("container"):
+            _build_xrd(src, p, version, tag, ref, work, log)
         else:
-            log("step 1/3: qcow2 disk image - no install needed")
-            if os.path.basename(src) != os.path.basename(qcow):
-                os.rename(src, qcow)
-
-        log("step 2/3: preparing a private vrnetlab build tree")
-        tree = os.path.join(work, "vrnetlab")
-        _stream([RSYNC, "-a", "--exclude", "*.qcow2", "--exclude", "*.iso", "--exclude", "*.tgz",
-                 "--exclude", "*.vmdk", "--exclude", "cidfile", "--exclude", ".venv",
-                 vrnetlab_src(log).rstrip("/") + "/", tree + "/"], log)
-        pdir = os.path.join(tree, p["dir"])
-        if not os.path.isdir(pdir):
-            raise VendorError("vrnetlab has no %s directory" % p["dir"])
-        shutil.move(qcow, os.path.join(pdir, os.path.basename(qcow)))
-
-        log("step 3/3: building %s with vrnetlab (this boots the router once more to "
-            "prepare it - a few minutes)" % ref)
-        cmd = [MAKE, "-C", pdir, "IMAGE=%s" % os.path.basename(qcow), "VERSION=%s" % tag] \
-            + p["make"] + ["docker-build"]
-        log("$ " + " ".join(cmd))
-        _stream(cmd, log, timeout=3600)
+            _build_vm(src, p, version, tag, ref, work, log)
         if not image_exists(ref):
-            raise VendorError("vrnetlab finished but %s does not exist" % ref)
+            raise VendorError("the build finished but %s does not exist" % ref)
         rc, out, _ = _run([DOCKER, "image", "inspect", "-f", "{{.Size}}", ref])
         size = int(out.strip() or 0)
-        log("ready: %s (%.1f GB, containerlab kind %s) after %d min - it is in the builder "
-            "palette and can be used in any topology" % (ref, size / 1024**3, p["kind"],
-                                                         (time.time() - t0) // 60))
+        log("ready: %s (%.1f GB, containerlab kind %s) after %d min - %s"
+            % (ref, size / 1024**3, p["kind"], (time.time() - t0) // 60,
+               "use it in a topology file with this kind; the builder has no config template for it"
+               if p["kind"] in NO_HEALTH else
+               "it is in the builder palette and can be used in any topology"))
     finally:
         # our own scratch directory: the upload, the disks and the build tree
         shutil.rmtree(work, ignore_errors=True)
@@ -348,12 +647,21 @@ BOOT = {    # kind -> netmiko driver, boot timeout (s), RAM needed (MB)
     "cisco_n9kv":        ("cisco_nxos", 1200, 10240),
     "cisco_xrv9k":       ("cisco_xr", 1800, 16384),
     "cisco_xrd_vrouter": ("cisco_xr", 900, 8192),
+    "cisco_xrd":         ("cisco_xr", 600, 2048),
 }
+# plain containers without a health check: "up" means SSH lets us in
+NO_HEALTH = ("cisco_xrd",)
 BOOT_ENV = {"USERNAME": "clab", "PASSWORD": "clab@123"}
 
 
+def boot_kind(ref, kind):
+    """The kind to boot-test an image as; the builder has no template for some."""
+    if not kind and re.search(r"(^|/)xrd-control-plane:", ref or ""):
+        return "cisco_xrd"
+    return kind
+
+
 def load_tests():
-    import json
     try:
         with open(TESTS_FILE) as fh:
             return json.load(fh)
@@ -362,7 +670,6 @@ def load_tests():
 
 
 def _save_test(ref, res):
-    import json
     tests = load_tests()
     tests[ref] = res
     os.makedirs(os.path.dirname(TESTS_FILE), exist_ok=True)
@@ -402,10 +709,31 @@ def _mem_available_mb():
     return 0
 
 
+def _login_version(cname, driver):
+    """Log in with the credentials the node was started with: (user, show version)."""
+    rc, out, _ = _run([DOCKER, "inspect", "-f", "{{json .Config.Cmd}} {{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", cname])
+    cmd_json, _, ip = out.strip().rpartition(" ")
+    try:
+        cmd = json.loads(cmd_json or "[]") or []
+    except ValueError:
+        cmd = []
+    creds = {cmd[i][2:]: cmd[i + 1] for i in range(len(cmd) - 1)
+             if cmd[i] in ("--username", "--password")}
+    user = creds.get("username") or BOOT_ENV["USERNAME"]
+    pw = creds.get("password") or BOOT_ENV["PASSWORD"]
+    from netmiko import ConnectHandler
+    conn = ConnectHandler(device_type=driver, host=ip, username=user, password=pw,
+                          conn_timeout=30, auth_timeout=30, fast_cli=False)
+    try:
+        ver = conn.send_command("show version", read_timeout=90)
+    finally:
+        conn.disconnect()
+    return user, ver
+
+
 def boot_test(ref, kind, log, avoid_subnets=()):
     """Start ref as a one-node lab and check it boots. Returns the result dict
     (also stored in TESTS_FILE); raises VendorError when it does not boot."""
-    import json
     if kind not in BOOT:
         raise VendorError("no boot test for kind %s" % kind)
     driver, timeout, ram = BOOT[kind]
@@ -441,6 +769,12 @@ def boot_test(ref, kind, log, avoid_subnets=()):
             status = out.strip()
             if status == "running healthy":
                 break
+            if kind in NO_HEALTH and status.startswith("running"):
+                try:
+                    user, ver = _login_version(cname, driver)
+                    break
+                except Exception:                       # noqa: BLE001 - still booting
+                    pass
             if not status.startswith("running"):
                 raise VendorError("the container stopped (%s)" % (status or "gone"))
             if time.time() - last > 30:
@@ -450,24 +784,9 @@ def boot_test(ref, kind, log, avoid_subnets=()):
         else:
             raise VendorError("not healthy after %d min" % (timeout // 60))
         boot_s = int(time.time() - t0)
-        log("  healthy after %ds - logging in" % boot_s)
-        rc, out, _ = _run([DOCKER, "inspect", "-f", "{{json .Config.Cmd}} {{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", cname])
-        cmd_json, _, ip = out.strip().rpartition(" ")
-        try:
-            cmd = json.loads(cmd_json or "[]") or []
-        except ValueError:
-            cmd = []
-        creds = {cmd[i][2:]: cmd[i + 1] for i in range(len(cmd) - 1)
-                 if cmd[i] in ("--username", "--password")}
-        user = creds.get("username") or BOOT_ENV["USERNAME"]
-        pw = creds.get("password") or BOOT_ENV["PASSWORD"]
-        from netmiko import ConnectHandler
-        conn = ConnectHandler(device_type=driver, host=ip, username=user, password=pw,
-                              conn_timeout=30, auth_timeout=30, fast_cli=False)
-        try:
-            ver = conn.send_command("show version", read_timeout=90)
-        finally:
-            conn.disconnect()
+        if kind not in NO_HEALTH:
+            log("  healthy after %ds - logging in" % boot_s)
+            user, ver = _login_version(cname, driver)
         vline = next((l.strip() for l in ver.splitlines()
                       if re.search(r"(Software|NXOS|NX-OS|IOS XR|IOS XE).*[Vv]ersion|^\s*NXOS: version|"
                                    r"Cisco IOS XE Software|Cisco IOS XR Software", l)), "")
