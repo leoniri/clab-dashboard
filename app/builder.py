@@ -44,6 +44,14 @@ KINDS = {
         "env": {"VCPU": "2", "RAM": "8192", "XRD_NIC_TYPE": "igb",
                 "PASSWORD": "clab@123"},
     },
+    "cisco_xrd": {
+        # XRd Control Plane: a plain container, no VM. containerlab hands the
+        # config over as it is, so the login has to be in it; the management
+        # address is picked up from eth0. Ports are named Gi0-0-0-N, from 0.
+        "os": "IOS-XR", "vendor": "Cisco", "if_style": "xr", "configure": True,
+        "port": "Gi0-0-0-%d", "port_base": 0, "login_in_config": True,
+        "mgmt_in_config": False, "ram_mb": 2048, "env": {},
+    },
     "cisco_n9kv": {
         # vrnetlab n9kv: the launcher applies its own bootstrap (hostname, user,
         # mgmt0 in VRF management) and then our file, line by line, in config mode
@@ -81,7 +89,8 @@ def clab_kind(kind):
 
 def port_name(kind, eth_index):
     """The link endpoint name containerlab expects for data port N."""
-    return (KINDS.get(kind, {}).get("port") or "eth%d") % eth_index
+    k = KINDS.get(kind, {})
+    return (k.get("port") or "eth%d") % (eth_index - 1 + k.get("port_base", 1))
 
 # repository name -> kind, plus anything worth warning about before you pick it
 IMAGE_HINTS = [
@@ -96,9 +105,8 @@ IMAGE_HINTS = [
     (r"^ios-xr/xrd-vrouter",       None,
      "raw Cisco image - XRd refuses containerlab's linux interface names; "
      "use the vrnetlab/cisco_xrd-vrouter build instead"),
-    (r"^ios-xr/xrd-control-plane", None,
-     "XRd Control Plane - works in a topology file as kind cisco_xrd; "
-     "no builder template yet"),
+    (r"^ios-xr/xrd-control-plane", "cisco_xrd",
+     "XRd Control Plane: about 2 GB per node, boots in under a minute, no VM"),
     (r"frrouting/frr",             "frr",
      "FRR: addressing, IS-IS/OSPF, SR-MPLS, BGP and L3VPN templates"),
     (r"nokia/srlinux",             "nokia_srlinux",
@@ -396,6 +404,9 @@ def cfg_iosxr(node, igp, opts):
     L.append("hostname %s" % node["name"])
     L.append("logging console disable")
     L.append("!")
+    if node["meta"].get("login_in_config"):
+        L += ["username clab", " group root-lr", " group cisco-support",
+              " secret 0 clab@123", "!"]
     L.append("line default")
     L.append(" transport input ssh")
     L.append("!")
@@ -415,11 +426,12 @@ def cfg_iosxr(node, igp, opts):
               "!"]
     if node.get("bgp") and node["bgp"]["ebgp"]:
         L += ["route-policy PASS", "  pass", "end-policy", "!"]
-    # Without this the node is unreachable on the clab bridge.
-    L.append("interface MgmtEth0/RP0/CPU0/0")
-    L.append(" ipv4 address %s %s" % (node["mgmt_ip"], node["mgmt_mask"]))
-    L.append(" no shutdown")
-    L.append("!")
+    if node["meta"]["mgmt_in_config"]:
+        # Without this the node is unreachable on the clab bridge.
+        L.append("interface MgmtEth0/RP0/CPU0/0")
+        L.append(" ipv4 address %s %s" % (node["mgmt_ip"], node["mgmt_mask"]))
+        L.append(" no shutdown")
+        L.append("!")
     L.append("interface Loopback0")
     L.append(" ipv4 address %s 255.255.255.255" % node["loopback"])
     L.append("!")
@@ -480,7 +492,9 @@ def cfg_iosxr(node, igp, opts):
         L += _bgp_xr(node)
     # XR needs an explicit commit; bare `end` leaves it prompting about
     # uncommitted changes.
-    L.append("commit")
+    # XRd Control Plane loads the file itself and rejects the word.
+    if not node["meta"].get("login_in_config"):
+        L.append("commit")
     L.append("end")
     return "\n".join(L) + "\n"
 
@@ -1108,7 +1122,7 @@ def generate(spec):
     for n in nodes:
         if not n["ifaces"]:
             warnings.append("%s has no links - it will boot isolated" % n["name"])
-        if n["_next_eth"] - 1 > 8:
+        if n["_next_eth"] - 1 > 8 and n["meta"]["env"]:
             warnings.append("%s has %d links; most vrnetlab kinds expose 8 data "
                             "interfaces" % (n["name"], n["_next_eth"] - 1))
 

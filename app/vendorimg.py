@@ -615,11 +615,9 @@ def build(src, platform, version, tag, log, replace=False, boottest=True, avoid_
             raise VendorError("the build finished but %s does not exist" % ref)
         rc, out, _ = _run([DOCKER, "image", "inspect", "-f", "{{.Size}}", ref])
         size = int(out.strip() or 0)
-        log("ready: %s (%.1f GB, containerlab kind %s) after %d min - %s"
-            % (ref, size / 1024**3, p["kind"], (time.time() - t0) // 60,
-               "use it in a topology file with this kind; the builder has no config template for it"
-               if p["kind"] in NO_HEALTH else
-               "it is in the builder palette and can be used in any topology"))
+        log("ready: %s (%.1f GB, containerlab kind %s) after %d min - it is in the builder "
+            "palette and can be used in any topology"
+            % (ref, size / 1024**3, p["kind"], (time.time() - t0) // 60))
     finally:
         # our own scratch directory: the upload, the disks and the build tree
         shutil.rmtree(work, ignore_errors=True)
@@ -652,13 +650,6 @@ BOOT = {    # kind -> netmiko driver, boot timeout (s), RAM needed (MB)
 # plain containers without a health check: "up" means SSH lets us in
 NO_HEALTH = ("cisco_xrd",)
 BOOT_ENV = {"USERNAME": "clab", "PASSWORD": "clab@123"}
-
-
-def boot_kind(ref, kind):
-    """The kind to boot-test an image as; the builder has no template for some."""
-    if not kind and re.search(r"(^|/)xrd-control-plane:", ref or ""):
-        return "cisco_xrd"
-    return kind
 
 
 def load_tests():
@@ -760,6 +751,7 @@ def boot_test(ref, kind, log, avoid_subnets=()):
     res = {"ok": False, "when": time.strftime("%Y-%m-%d %H:%M"), "kind": kind}
     try:
         log("boot test: starting %s as a one-node lab (%s, mgmt %s)" % (ref, name, subnet))
+        sysbin.raise_inotify(topo, log)
         _stream([CLAB, "deploy", "-t", topo], log, every=25, timeout=600)
         last, status = 0, ""
         while time.time() - t0 < timeout:

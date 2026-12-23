@@ -658,6 +658,8 @@ class JobManager:
                     job.append("dashboard error: %s" % exc)
                     job.rc = 1
             else:
+                if len(step) > 2 and step[0] == CLAB and step[1] == "deploy":
+                    sysbin.raise_inotify(step[-1], job.append)
                 job.append("$ " + " ".join(step))
                 try:
                     proc = subprocess.Popen(
@@ -1260,8 +1262,7 @@ class Handler(BaseHTTPRequestHandler):
             tests = vendorimg.load_tests()
             for im in body["images"]:
                 im["boot_test"] = tests.get(im.get("ref"))
-                im["boot_testable"] = (vendorimg.boot_kind(im.get("ref"), im.get("kind"))
-                                       in vendorimg.BOOT)
+                im["boot_testable"] = (im.get("kind") in vendorimg.BOOT)
             body["disk"] = images.disk_usage()
             self._json(body)
         elif u.path == "/api/images/vendor-check":
@@ -1889,7 +1890,7 @@ def _images_post(handler, p):
     elif op == "boottest":
         ref = images.check_ref(p.get("ref"))
         hint = {i["image"]: i for i in builder.list_images()}.get(ref) or {}
-        kind = vendorimg.boot_kind(ref, hint.get("kind"))
+        kind = hint.get("kind")
         if kind not in vendorimg.BOOT:
             return 400, {"error": "no boot test for %s (kind %s)" % (ref, kind or "unknown")}
         steps = [("boot test " + ref, lambda log: vendorimg.boot_test(ref, kind, log, _lab_subnets()))]
@@ -2072,7 +2073,7 @@ def _topo_apply_post(handler, p):
     ch, lid, path = pl["changes"], lab["id"], lab["path"]
     fresh = lambda: COLLECTOR.index().get(lid) or lab       # noqa: E731
     steps = []
-    routers = [n["name"] for n in lab.get("nodes", []) if n.get("kind") in topoedit.ROUTERS]
+    routers = [n["name"] for n in lab.get("nodes", []) if topoedit.router_meta(n.get("kind"))]
     running_routers = [c["short"] for c in lab.get("containers") or []
                        if c.get("state") == "running" and c.get("short") in routers]
 
@@ -2096,6 +2097,10 @@ def _topo_apply_post(handler, p):
             names = ["clab-%s-%s" % (lab["name"], n["name"]) for n in fresh().get("nodes", [])
                      if n.get("kind") in topoedit.ROUTERS]
             topoedit.wait_healthy(names, log, timeout=1200)
+            cur = fresh()
+            for n in cur.get("nodes", []):
+                if n.get("kind") in topoedit.CONTAINER_ROUTERS:
+                    topoedit.wait_login(cur, n["name"], log)
         steps.append(("wait for the routers to boot", wait_all))
     elif pl["running"]:
         live_links = [l for l in ch["add_links"]

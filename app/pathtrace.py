@@ -589,7 +589,7 @@ class Tracer:
     def link_out(self, node, out_if):
         """(link, far node, far port) for an outgoing platform interface."""
         plat = self.platform(node)
-        port = out_if if plat in ("linux", "frr") else livestate.to_port(plat, out_if)
+        port = out_if if plat in ("linux", "frr") else livestate.to_port(plat, out_if, self.nodes[node].get("kind"))
         for l in self.lab.get("links") or []:
             if l["a"] == node and l["a_if"] == port:
                 return l, l["b"], l["b_if"]
@@ -1005,7 +1005,7 @@ class Tracer:
             # use whatever interface it really has that maps to this port
             self.vrf_of(node, name)
             for real in self.ifvrf.get(node) or {}:
-                if livestate.to_port(plat, real) == port:
+                if livestate.to_port(plat, real, self.nodes[node].get("kind")) == port:
                     return real
         return name
 

@@ -61,23 +61,37 @@ ROUTERS = {
     "cisco_xrd_vrouter": {"max_eth": 32, "contiguous": True,  "if": "xr", "disks": (".qcow2", ".iso")},
     "cisco_n9kv":        {"max_eth": 64, "contiguous": False, "if": "nxos", "disks": (".qcow2",)},
 }
+# routers that are plain containers but are told their ports when the container
+# is created: a new port needs a redeploy, and there is no VM disk to reset
+CONTAINER_ROUTERS = {"cisco_xrd": {"max_eth": 32, "if": "xr"}}
 # native containers: interfaces can come and go at any time (SR Linux picks up
 # e1-N netdevs whenever they appear - containerlab itself adds them after start)
 NATIVE = {"linux", "nokia_srlinux"}
 LINUX_MAX_ETH = 64
 NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,30}$")
 PORT_RE = re.compile(r"^(?:eth|e1-)([1-9][0-9]{0,2})$")
-# data port N as containerlab names it, per kind (default ethN)
-PORT_FMT = {"nokia_srlinux": "e1-%d"}
+XRD_PORT_RE = re.compile(r"^Gi0-0-0-(0|[1-9][0-9]{0,2})$")
+# data port N (from 1) as containerlab names it, per kind (default ethN);
+# XRd Control Plane counts from 0
+PORT_FMT = {"nokia_srlinux": "e1-%d", "cisco_xrd": "Gi0-0-0-%d"}
 
 
-def port_fmt(kind):
-    return PORT_FMT.get(kind, "eth%d")
+def router_meta(kind):
+    return ROUTERS.get(kind) or CONTAINER_ROUTERS.get(kind)
+
+
+def port_name(kind, n):
+    return PORT_FMT.get(kind, "eth%d") % (n - 1 if kind == "cisco_xrd" else n)
 
 
 def port_num(port):
     m = PORT_RE.match(str(port or ""))
-    return int(m.group(1)) if m else 0
+    if m:
+        return int(m.group(1))
+    m = XRD_PORT_RE.match(str(port or ""))
+    return int(m.group(1)) + 1 if m else 0
+
+
 SPECIAL = ("host", "mgmt-net", "macvlan", "vxlan", "vxlan-stitch", "dummy", "bridge")
 
 
@@ -94,7 +108,7 @@ def _run(cmd, timeout=120, inp=None):
 
 
 def iface_name(kind, n, nic=None):
-    style = (ROUTERS.get(kind) or {}).get("if")
+    style = (router_meta(kind) or {}).get("if")
     if style == "xe":
         return "GigabitEthernet%d" % (n + 1)
     if style == "xr":
@@ -190,7 +204,7 @@ def ports(lab):
     res = {}
     for n in nodes:
         kind = _node_kind(doc, n)
-        r = ROUTERS.get(kind)
+        r, m = ROUTERS.get(kind), router_meta(kind)
         c = _container(lab, n)
         live = []
         if r and c and c.get("state") == "running":
@@ -199,23 +213,18 @@ def ports(lab):
         res[n] = {"kind": kind, "router": bool(r), "native": kind in NATIVE,
                   "running": bool(c and c.get("state") == "running"),
                   "used": used.get(n, {}), "nic_ports": live,
-                  "max_eth": r["max_eth"] if r else LINUX_MAX_ETH,
-                  "port_fmt": port_fmt(kind),
-                  "names": {(port_fmt(kind) % i): iface_name(kind, i, node_nic(lab, n))
-                            for i in range(1, (r["max_eth"] if r else 8) + 1)}}
+                  "max_eth": m["max_eth"] if m else LINUX_MAX_ETH,
+                  "names": {port_name(kind, i): iface_name(kind, i, node_nic(lab, n))
+                            for i in range(1, (m["max_eth"] if m else 8) + 1)}}
     return res
 
 
 def pick_port(info, taken=()):
     """Best free port: one the running VM already has a NIC for, else the lowest free."""
     used = set(info["used"]) | set(taken)
-    fmt = info.get("port_fmt") or "eth%d"
-    for n in info["nic_ports"]:
-        if fmt % n not in used:
-            return fmt % n
-    for n in range(1, info["max_eth"] + 1):
-        if fmt % n not in used:
-            return fmt % n
+    for n in list(info["nic_ports"]) + list(range(1, info["max_eth"] + 1)):
+        if port_name(info["kind"], n) not in used:
+            return port_name(info["kind"], n)
     return None
 
 
@@ -287,11 +296,11 @@ def plan(lab, changes, kinds_supported):
                 continue
             kind = new_kind.get(n) or _node_kind(doc, n)
             kind = "linux" if kind == "frr" else kind
-            lim = (ROUTERS.get(kind) or {}).get("max_eth", LINUX_MAX_ETH)
-            fmt = port_fmt(kind)
-            if not re.match("^" + fmt.replace("%d", r"([1-9][0-9]{0,2})") + "$", str(p or "")) \
-                    or port_num(p) > lim:
-                errors.append("%s: port %r must be %s..%s" % (n, p, fmt % 1, fmt % lim))
+            lim = (router_meta(kind) or {}).get("max_eth", LINUX_MAX_ETH)
+            num = port_num(p)
+            if not 1 <= num <= lim or p != port_name(kind, num):
+                errors.append("%s: port %r must be %s..%s"
+                              % (n, p, port_name(kind, 1), port_name(kind, lim)))
             elif "%s:%s" % (n, p) in busy:
                 errors.append("%s:%s is already connected" % (n, p))
             busy.add("%s:%s" % (n, p))
@@ -381,6 +390,10 @@ def _next_mgmt_ip(doc, taken_extra=()):
 def _base_config(kind, name):
     if ROUTERS.get(kind, {}).get("if") == "xe":
         return "hostname %s\n!\nend\n" % name
+    if kind == "cisco_xrd":                 # nothing adds the login for this kind
+        return ("hostname %s\n!\nusername clab\n group root-lr\n group cisco-support\n"
+                " secret 0 clab@123\n!\nline default\n transport input ssh\n!\n"
+                "ssh server v2\nssh server vrf default\n!\nend\n" % name)
     if ROUTERS.get(kind, {}).get("if") == "xr":
         return "hostname %s\nend\n" % name
     return None
@@ -597,6 +610,24 @@ def wait_healthy(cnames, log, timeout=900):
         time.sleep(5)
     if pending:
         raise TopoError("%s did not become healthy within %d s" % (", ".join(sorted(pending)), timeout))
+
+
+def wait_login(lab, node, log, timeout=300):
+    """XRd Control Plane has no health check: it is up when SSH lets us in."""
+    import devcfg
+    t0 = time.time()
+    while True:
+        try:
+            _, _, c, plat = devcfg.resolve({lab["id"]: lab}, lab["id"], node)
+            devcfg._connect(lab, node, c, plat).disconnect()
+            log("  %s accepts logins (%ds)" % (node, time.time() - t0))
+            return
+        except devcfg.DevError as exc:
+            if _health(_cname(lab, node)).split(" ")[0] not in ("running", "restarting"):
+                raise TopoError("%s stopped while booting - see its container log" % node)
+            if time.time() - t0 > timeout:
+                raise TopoError("%s did not accept a login within %d s: %s" % (node, timeout, exc))
+        time.sleep(5)
 
 
 def _cname(lab, node):
@@ -833,7 +864,7 @@ def link_config(lab, node, kind, port, addr, igp):
         cfg = ""
     ifc = ipaddress.ip_interface(addr)
     name = node_iface(lab, node, kind, port)
-    style = ROUTERS[kind]["if"]
+    style = router_meta(kind)["if"]
     isis = re.search(r"^router isis (\S+)", cfg, re.M)
     ospf = re.search(r"^router ospf (\S+)", cfg, re.M)
     area = (re.search(r"ip (?:router )?ospf \S+ area (\S+)", cfg)
@@ -991,7 +1022,7 @@ def configure_links(lab_index_fn, lab_id, ch, log):
                     _ns(_cname(lab, n), *cmd)
                 log("  %s: %s on %s (not persistent - add an exec: line for a redeploy)" % (n, addr, p))
                 continue
-            if kind not in ROUTERS or not c:
+            if not router_meta(kind) or not c:
                 log("  %s: skipped (%s)" % (n, "not running" if not c else "no template for " + kind))
                 continue
             text = link_config(lab, n, kind, p, addr, l.get("igp"))

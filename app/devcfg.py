@@ -13,7 +13,7 @@ ones run a VM inside the container, reached over SSH on its management
 address; FRR and SR Linux are native containers, driven with docker exec:
 
     cisco_c8000v, cisco_csr1000v   netmiko cisco_xe
-    cisco_xrd_vrouter              netmiko cisco_xr
+    cisco_xrd_vrouter, cisco_xrd   netmiko cisco_xr
     cisco_n9kv                     netmiko cisco_nxos
     linux + an FRR image           docker exec vtysh    (frr.conf is bind-mounted)
     nokia_srlinux                  docker exec sr_cli   (startup is a .cli file)
@@ -60,6 +60,7 @@ SUPPORTED = {
     "cisco_c8000v": "cisco_xe",
     "cisco_csr1000v": "cisco_xe",
     "cisco_xrd_vrouter": "cisco_xr",
+    "cisco_xrd": "cisco_xr",
     "cisco_n9kv": "cisco_nxos",
     "nokia_srlinux": "srl",
 }
@@ -360,8 +361,10 @@ XR_DROP_LINES = [
 
 
 def clean_xr(text, user=DEFAULT_USER):
-    """IOS-XR running-config -> first-boot config for the vrnetlab XRd launcher."""
-    return _explicit_no_shut(_drop(text, XR_DROP_BLOCKS + [r"^username %s$" % re.escape(user)],
+    """IOS-XR running-config -> first-boot config. `user` is the login the vrnetlab
+    launcher recreates; None keeps every user."""
+    return _explicit_no_shut(_drop(text, XR_DROP_BLOCKS
+                                   + ([r"^username %s$" % re.escape(user)] if user else []),
                                    XR_DROP_LINES))
 
 
@@ -424,7 +427,11 @@ def _clean(platform, raw, lab, node):
     user, _ = credentials(lab, node)
     if platform == "cisco_nxos":
         return clean_nxos(raw, user)
-    return clean_xe(raw, user) if platform == "cisco_xe" else clean_xr(raw, user)
+    if platform == "cisco_xe":
+        return clean_xe(raw, user)
+    kind = next((n.get("kind") for n in lab.get("nodes") or [] if n.get("name") == node), None)
+    # XRd Control Plane has no launcher to put the login back at the next boot
+    return clean_xr(raw, None if kind == "cisco_xrd" else user)
 
 
 def running_config(lab_index, lab_id, node):

@@ -829,6 +829,8 @@ try{ showIfs = localStorage.getItem("clabd-topo-ifs") !== "0"; }catch(e){}
 function platformIf(kind, image, ifn, nic){
   var s=/^e1-(\d+)$/.exec(ifn||"");
   if(s && kind==="nokia_srlinux") return "ethernet-1/"+s[1];
+  var c=/^Gi0-0-0-(\d+)$/.exec(ifn||"");
+  if(c && kind==="cisco_xrd") return "GigabitEthernet0/0/0/"+c[1];
   var m=/^eth(\d+)$/.exec(ifn||"");
   if(!m) return ifn||"";
   var n=+m[1];
@@ -1492,7 +1494,7 @@ function nodeLink(name){
 }
 
 // ---------- link: live state and actions ----------
-var VM_KINDS={cisco_c8000v:1, cisco_csr1000v:1, cisco_xrd_vrouter:1, cisco_n9kv:1};
+var VM_KINDS={cisco_c8000v:1, cisco_csr1000v:1, cisco_xrd_vrouter:1, cisco_xrd:1, cisco_n9kv:1};
 function liveOf(l){
   var src = rp.run ? rp.live : (live.on && live.data);
   if(!src || !src.links || !l.id) return null;
@@ -3010,7 +3012,7 @@ function renderLabPanel(box){
 
 function kindLabel(n){
   if(n.kind==="linux" && isFrrImage(n.image)) return "FRR";
-  return {cisco_c8000v:"IOS-XE · c8000v", cisco_csr1000v:"IOS-XE · csr1000v", cisco_xrd_vrouter:"IOS-XR · XRd",
+  return {cisco_c8000v:"IOS-XE · c8000v", cisco_csr1000v:"IOS-XE · csr1000v", cisco_xrd_vrouter:"IOS-XR · XRd", cisco_xrd:"IOS-XR · XRd control plane",
           cisco_n9kv:"NX-OS · n9kv", nokia_srlinux:"SR Linux", linux:"Linux"}[n.kind] || n.kind;
 }
 // everything the map card summarises, in full
@@ -3575,13 +3577,13 @@ document.addEventListener("keydown",function(e){
 // Changes are staged on the canvas (new = dashed blue, removed = dashed red),
 // then reviewed: the server says how each one will be applied to a running
 // lab (live / restart one router / redeploy) before anything happens.
-var ROUTER_KINDS = {cisco_c8000v:{max:9}, cisco_csr1000v:{max:9}, cisco_xrd_vrouter:{max:32}, cisco_n9kv:{max:64}};
+var ROUTER_KINDS = {cisco_c8000v:{max:9}, cisco_csr1000v:{max:9}, cisco_xrd_vrouter:{max:32}, cisco_xrd:{max:32}, cisco_n9kv:{max:64}};
 // nodes whose config the dashboard can read, push and save
 function canConfigure(n){
   return !!(ROUTER_KINDS[n.kind] || n.kind==="nokia_srlinux" || n.kind==="frr"
             || (n.kind==="linux" && isFrrImage(n.image)));
 }
-function portName(n, i){ return (n.kind==="nokia_srlinux" ? "e1-" : "eth") + i; }
+function portName(n, i){ return n.kind==="cisco_xrd" ? "Gi0-0-0-"+(i-1) : (n.kind==="nokia_srlinux" ? "e1-" : "eth") + i; }
 var editing = false, ldrag = null, portInfo = {}, subnets = [], images = [];
 
 function startLinkDrag(e, n){
@@ -3690,6 +3692,7 @@ function portChoices(n){
   for(var i=1;i<=max;i++){
     var p=portName(n,i); if(taken[p]) continue;
     var how = !lab.running || !inf.running || !ROUTER_KINDS[n.kind] ? "" :
+              n.kind==="cisco_xrd" ? "redeploys the lab" :
               (inf.nic_ports||[]).indexOf(i)>=0 ? "live" : "restarts "+n.name;
     out.push({port:p, name:ifInfo(n,p).short, how:how});
     if(!best && how!==("restarts "+n.name)) best=p;

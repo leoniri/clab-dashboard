@@ -474,14 +474,14 @@ function toast(msg, ms){
   UI.toast(msg, /(must|taken|drop the|not picked|error|fail)/i.test(msg) ? "warn" : "info", ms);
 }
 function kindClass(kind){
-  return kind === "cisco_xrd_vrouter" ? "k-xr"
+  return /^cisco_xrd/.test(kind) ? "k-xr"
        : kind === "cisco_n9kv" ? "k-nx"
        : kind === "frr" ? "k-frr"
        : kind === "nokia_srlinux" ? "k-srl"
        : kind === "linux" ? "k-lin" : "k-xe";
 }
 function kindTag(kind){
-  return kind === "cisco_xrd_vrouter" ? ["xr","IOS-XR"]
+  return /^cisco_xrd/.test(kind) ? ["xr","IOS-XR"]
        : kind === "cisco_n9kv" ? ["nx","NX-OS"]
        : kind === "frr" ? ["frr","FRR"]
        : kind === "nokia_srlinux" ? ["srl","SR Linux"]
@@ -645,7 +645,7 @@ function vendorGroup(im){
 }
 function loadImages(){
   fetch("api/images").then(function(r){ return r.json(); }).then(function(d){
-    var ORDER = {cisco_c8000v:1, cisco_csr1000v:2, cisco_xrd_vrouter:3, cisco_n9kv:4, nokia_srlinux:5, frr:6, linux:9};
+    var ORDER = {cisco_c8000v:1, cisco_csr1000v:2, cisco_xrd_vrouter:3, cisco_xrd:3.5, cisco_n9kv:4, nokia_srlinux:5, frr:6, linux:9};
     images = (d.images || []).slice().sort(function(a, b){
       return (ORDER[a.kind] || 20) - (ORDER[b.kind] || 20) || a.image.localeCompare(b.image); });
     renderPalette();

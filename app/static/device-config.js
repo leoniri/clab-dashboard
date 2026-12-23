@@ -139,7 +139,7 @@ function open(lab, node, opts){
   var nd = ((lab.nodes || []).filter(function(n){ return n.name === node; })[0]) || {};
   var plat = nd.kind === "nokia_srlinux" ? "srl"
            : (nd.kind === "frr" || (nd.kind === "linux" && /frr/.test(nd.image || ""))) ? "frr"
-           : nd.kind === "cisco_xrd_vrouter" ? "xr" : "ios";
+           : /^cisco_xrd/.test(nd.kind) ? "xr" : "ios";
   pRun.appendChild(el("p","dc-hint", plat === "srl"
     ? "Shown as flat `set` commands, the way it is saved to the node's .cli startup file. What "
       + "containerlab's bootstrap owns (management, TLS, gNMI/JSON-RPC, AAA, the factory ACLs) is left out."

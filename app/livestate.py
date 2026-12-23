@@ -52,7 +52,19 @@ IP_RE = r"\d+\.\d+\.\d+\.\d+"
 # interface name -> clab port
 # --------------------------------------------------------------------------
 
-def to_port(platform, ifname):
+def node_kind(lab, node):
+    return next((n.get("kind") for n in (lab or {}).get("nodes") or [] if n.get("name") == node), None)
+
+
+def to_port(platform, ifname, kind=None):
+    port = _to_port(platform, ifname)
+    # XRd Control Plane: containerlab calls the port Gi0-0-0-N, counted from 0
+    if kind == "cisco_xrd" and port:
+        return "Gi0-0-0-%d" % (int(port[3:]) - 1)
+    return port
+
+
+def _to_port(platform, ifname):
     s = (ifname or "").strip()
     if platform == "frr":
         m = re.match(r"^(eth\d+)", s)
@@ -487,6 +499,7 @@ class LabPoller(threading.Thread):
                 self.sr.pop(n["name"], None)
                 continue
             if plat in devcfg.SUPPORTED.values() and plat not in devcfg.EXEC_PLATFORMS \
+                    and n.get("kind") != "cisco_xrd" \
                     and c.get("status") not in ("healthy", None, ""):
                 self.proto[n["name"]] = {"platform": plat, "igp": [], "bgp": [], "ips": [],
                                          "error": "still booting", "t": time.time()}
@@ -524,7 +537,7 @@ class LabPoller(threading.Thread):
                             pass
                         raise
             for a in igp:
-                a["port"] = to_port(plat, a.get("iface"))
+                a["port"] = to_port(plat, a.get("iface"), node_kind(lab, name))
             self.proto[name] = {"platform": plat, "igp": igp, "bgp": bgp, "ips": ips,
                                 "error": None, "t": time.time()}
         except Exception as exc:                      # noqa: BLE001
@@ -544,7 +557,7 @@ class LabPoller(threading.Thread):
         if facts is None:
             return
         for a in facts.get("adj") or []:
-            a["port"] = to_port(plat, a.get("iface"))
+            a["port"] = to_port(plat, a.get("iface"), node_kind(self.lab(), name))
         facts["t"] = now
         self.sr[name] = facts
 

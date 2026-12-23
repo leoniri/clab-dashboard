@@ -47,8 +47,9 @@ TC = sysbin.find("tc")
 STATE_FILE = "/var/lib/clab-dashboard/link-failures.json"
 MAX_DURATION = 24 * 3600
 
+# kinds whose ports can be shut down on the router itself, over SSH
 VM_KINDS = {"cisco_c8000v": "xe", "cisco_csr1000v": "xe", "cisco_xrd_vrouter": "xr",
-            "cisco_n9kv": "nxos"}
+            "cisco_xrd": "xr", "cisco_n9kv": "nxos"}
 PORT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_./-]{0,30}$")
 
 # netem knobs: name -> (clab flag, unit, max)

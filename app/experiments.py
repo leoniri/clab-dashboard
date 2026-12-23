@@ -341,7 +341,7 @@ def parse_logs(text, offset, year, node, platform, lab, t_from, t_to):
                                                            msg.strip()).replace("VRF 'default' (0x60000000), ", "")[:240]}
         im = IF_RE.search(msg)
         if im:
-            port = livestate.to_port(platform, im.group(1).replace(" ", ""))
+            port = livestate.to_port(platform, im.group(1).replace(" ", ""), livestate.node_kind(lab, node))
             for l in lab.get("links") or []:
                 if (l["a"] == node and l["a_if"] == port) or (l["b"] == node and l["b_if"] == port):
                     ev["link"] = l["id"]

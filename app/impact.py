@@ -73,7 +73,7 @@ def _isis_blocks(text, head_re, metric_re):
     return out
 
 
-def node_costs(platform, run, igp):
+def node_costs(platform, run, igp, kind=None):
     """{port: cost} for one router; run(cmd) -> text."""
     raw = {}
     if platform in ("cisco_xe", "cisco_xr", "cisco_nxos"):
@@ -94,7 +94,7 @@ def node_costs(platform, run, igp):
             else:
                 raw = _isis_blocks(run("show isis interface"), r"^(\S+), Interface status",
                                    r"Metric:? L\d (\d+)")
-        return {livestate.to_port(platform, k): v for k, v in raw.items() if livestate.to_port(platform, k)}
+        return {livestate.to_port(platform, k, kind): v for k, v in raw.items() if livestate.to_port(platform, k)}
     if platform == "frr":
         if igp == "ospf":
             try:
@@ -129,7 +129,8 @@ def _costs(lab, poller, snap):
     def one(name):
         plat, proto = jobs[name]
         try:
-            costs = node_costs(plat, lambda cmd: poller.command(lab, name, cont[name], plat, cmd), proto)
+            costs = node_costs(plat, lambda cmd: poller.command(lab, name, cont[name], plat, cmd), proto,
+                               livestate.node_kind(lab, name))
         except Exception:                                  # noqa: BLE001
             costs = {}
         return name, {"proto": proto, "costs": costs, "platform": plat}
